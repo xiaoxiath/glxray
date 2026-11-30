@@ -1,5 +1,5 @@
 node_modules/
-dist/
+dist/*
 !dist/action.mjs
 coverage/
 *.tgz
