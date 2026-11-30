@@ -1,6 +1,6 @@
 {
   "name": "glxray",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Static X-ray for WebGL, Three.js & Web Game builds — catches hidden GPU VRAM bombs, transfer bloat, and platform budget regressions in <2s without a headless browser.",
   "type": "module",
   "license": "MIT",

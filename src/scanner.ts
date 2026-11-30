@@ -72,6 +72,10 @@ const IGNORED_REMOTE_HOSTS = [
   'github.com',
   'npmjs.org',
   'developer.mozilla.org',
+  // Engine SDK built-in default fallback URLs bundled inside vendor chunks
+  'assets.babylonjs.com',
+  'cdn.babylonjs.com',
+  'playground.babylonjs.com',
 ];
 
 const DOM_IMG_REF_RE = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;

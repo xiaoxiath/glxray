@@ -16,7 +16,7 @@ import type {
   ScanReport,
 } from './types.js';
 
-export const TOOL_VERSION = '0.1.0';
+export const TOOL_VERSION = '0.1.1';
 
 export * from './types.js';
 export { BUDGET_PRESETS, NETWORK_PROFILES, isValidPreset, isValidNetworkProfile } from './budgets/presets.js';

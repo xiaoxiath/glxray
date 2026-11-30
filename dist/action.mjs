@@ -2300,9 +2300,12 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
       continue;
     }
     const isOversized = maxDim > maxTextureDimension;
-    const isHeavyUncompressed = maxDim >= 1024 || tex.estVramBytes >= 4 * MB;
+    const isHeavyUncompressed = tex.estVramBytes >= 4 * MB;
     if (!isOversized && !isHeavyUncompressed) continue;
     if (tex.slot === "dom-image") {
+      if (!isOversized && (tex.format === "webp" || tex.format === "avif")) {
+        continue;
+      }
       const targetDim2 = isOversized ? maxTextureDimension : maxDim;
       const scale2 = isOversized ? targetDim2 / maxDim : 1;
       const newW2 = Math.max(4, Math.round(tex.width * scale2));
@@ -2469,20 +2472,31 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
     });
   }
   for (const asset of assets) {
-    if (asset.hasPrecompressedBr || asset.category !== "wasm" && asset.category !== "engine-data" && asset.category !== "js") {
-      continue;
-    }
+    if (asset.hasPrecompressedBr) continue;
     const compressibleDelta = asset.diskBytes - asset.brotliBytes;
-    if (asset.diskBytes >= 500 * KB && compressibleDelta >= 150 * KB) {
+    if (compressibleDelta < 256 * KB) continue;
+    if (asset.category === "engine-data" && asset.diskBytes >= 1 * MB) {
       prescriptions.push({
         id: nextId(),
         rule: "MISSING_PRECOMPRESSION",
-        severity: asset.category === "wasm" || asset.category === "engine-data" ? "high" : "low",
+        severity: "medium",
         target: asset.path,
-        title: `No pre-compressed .br artifact for ${asset.category.toUpperCase()} (${formatBytes(asset.diskBytes)} raw -> ${formatBytes(asset.brotliBytes)} br)`,
-        detail: `Ensure your CDN serves Brotli (Content-Encoding: br) or pre-compress during build to save ${formatBytes(compressibleDelta)} on the wire.`,
+        title: `Uncompressed engine container (${formatBytes(asset.diskBytes)} raw -> ${formatBytes(asset.brotliBytes)} br)`,
+        detail: `Cloudflare and CloudFront skip .data/.pck (application/octet-stream) by default. Enable CDN Compression Rules or pre-compress (.br) to avoid shipping ${formatBytes(compressibleDelta)} extra.`,
         estSaveTransferBytes: 0,
-        // already reflected in brotli total; this protects against raw serving
+        estSaveVramBytes: 0,
+        estSaveTransferMs: 0,
+        command: `brotli -q 11 -k ${shellQuote(asset.path)}`
+      });
+    } else if (asset.category === "wasm" && asset.diskBytes >= 10 * MB) {
+      prescriptions.push({
+        id: nextId(),
+        rule: "MISSING_PRECOMPRESSION",
+        severity: "low",
+        target: asset.path,
+        title: `Large WASM >= 10 MB without .br (${formatBytes(asset.diskBytes)} raw -> ${formatBytes(asset.brotliBytes)} br)`,
+        detail: `Exceeds AWS CloudFront's 10 MB automatic compression cap; on Cloudflare, pre-compressing at Brotli q11 can also beat edge dynamic q4 by ~10-20%.`,
+        estSaveTransferBytes: 0,
         estSaveVramBytes: 0,
         estSaveTransferMs: 0,
         command: `brotli -q 11 -k ${shellQuote(asset.path)}`
@@ -2503,46 +2517,33 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
         estSaveTransferMs: 0
       });
     }
-    if (finding.missingWasmPreloads.length > 0) {
+  }
+  for (const asset of assets) {
+    if (asset.category === "js" && asset.brotliBytes >= 600 * KB) {
       prescriptions.push({
         id: nextId(),
-        rule: "HTML_MISSING_WASM_PRELOAD",
-        severity: "low",
-        target: finding.file,
-        title: `Large WebAssembly binary not preloaded in ${finding.file}`,
-        detail: `Add <link rel="preload" href="${finding.missingWasmPreloads[0]}" as="fetch" crossorigin> so Wasm download starts in parallel with JS.`,
+        rule: "LARGE_UNSPLIT_JS",
+        severity: asset.brotliBytes >= 1500 * KB ? "high" : "medium",
+        target: asset.path,
+        title: `Heavy JS chunk (${formatBytes(asset.brotliBytes)} brotli / ${formatBytes(asset.diskBytes)} raw)`,
+        detail: `Consider splitting non-initial 3D loaders, physics engines, or post-processing behind dynamic import() and verifying tree-shaking.`,
         estSaveTransferBytes: 0,
         estSaveVramBytes: 0,
         estSaveTransferMs: 0
       });
     }
   }
-  for (const asset of assets) {
-    if (asset.category === "js" && asset.brotliBytes >= 400 * KB) {
-      prescriptions.push({
-        id: nextId(),
-        rule: "LARGE_UNSPLIT_JS",
-        severity: asset.brotliBytes >= 1 * MB ? "high" : "medium",
-        target: asset.path,
-        title: `Heavy JS chunk (${formatBytes(asset.brotliBytes)} brotli / ${formatBytes(asset.diskBytes)} raw)`,
-        detail: `Split non-initial 3D loaders, physics engines, or post-processing behind dynamic import() and verify tree-shaking.`,
-        estSaveTransferBytes: Math.round(asset.brotliBytes * 0.25),
-        estSaveVramBytes: 0,
-        estSaveTransferMs: calcTransferDeltaMs(Math.round(asset.brotliBytes * 0.25), network)
-      });
-    }
-  }
   const heavyRemote = remoteAssets.filter((r) => r.kind === "3d" || r.kind === "wasm");
-  if (heavyRemote.length > 0 || remoteAssets.length >= 3) {
-    const sampleUrls = (heavyRemote.length > 0 ? heavyRemote : remoteAssets).slice(0, 3).map((r) => r.url).join(", ");
-    const targetRef = (heavyRemote[0] ?? remoteAssets[0]).referencedBy[0] ?? "dist/";
+  if (heavyRemote.length > 0) {
+    const sampleUrls = heavyRemote.slice(0, 3).map((r) => r.url).join(", ");
+    const targetRef = heavyRemote[0].referencedBy[0] ?? "dist/";
     prescriptions.push({
       id: nextId(),
       rule: "UNAUDITED_REMOTE_ASSETS",
-      severity: heavyRemote.length > 0 ? "medium" : "low",
+      severity: "medium",
       target: targetRef,
-      title: `${remoteAssets.length} remote asset URL(s) fetched at runtime (${heavyRemote.length} 3D/Wasm) \u2014 unaudited by local scan`,
-      detail: `Remote CDN assets are excluded from local dist/ Disk/Transfer/VRAM totals. Sample: ${sampleUrls}${remoteAssets.length > 3 ? ` (+${remoteAssets.length - 3} more)` : ""}. Download or audit CDN assets before shipping to mobile.`,
+      title: `${heavyRemote.length} remote 3D/Wasm URL(s) fetched at runtime \u2014 unaudited by local scan`,
+      detail: `Remote CDN 3D/Wasm assets are excluded from local dist/ Disk/Transfer/VRAM totals. Sample: ${sampleUrls}${heavyRemote.length > 3 ? ` (+${heavyRemote.length - 3} more)` : ""}. Audit CDN assets separately before shipping to mobile.`,
       estSaveTransferBytes: 0,
       estSaveVramBytes: 0,
       estSaveTransferMs: 0
@@ -3054,7 +3055,11 @@ var IGNORED_REMOTE_HOSTS = [
   "schema.org",
   "github.com",
   "npmjs.org",
-  "developer.mozilla.org"
+  "developer.mozilla.org",
+  // Engine SDK built-in default fallback URLs bundled inside vendor chunks
+  "assets.babylonjs.com",
+  "cdn.babylonjs.com",
+  "playground.babylonjs.com"
 ];
 var DOM_IMG_REF_RE = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
 var CSS_URL_REF_RE = /url\(\s*["']?([^"')]+)["']?\s*\)/gi;
@@ -4070,7 +4075,7 @@ document.getElementById('caveats').innerHTML = DATA.caveats.map(c => '<li>' + es
 }
 
 // src/index.ts
-var TOOL_VERSION = "0.1.0";
+var TOOL_VERSION = "0.1.1";
 async function loadConfig(configPath) {
   const path = configPath ? resolve2(configPath) : resolve2(process.cwd(), "glxray.config.json");
   try {

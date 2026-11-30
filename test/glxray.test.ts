@@ -475,4 +475,51 @@ describe('End-to-end directory scan, budgets, diff & reporters', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('suppresses CDN-handled JS/Wasm precompression noise, thin LUT strips, already-WebP DOM images, and SDK fallback URLs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glxray-noise-'));
+    try {
+      await mkdir(join(dir, 'assets'), { recursive: true });
+
+      // Minimal valid VP8X WebP header (1280x720)
+      const webp1280 = Buffer.alloc(30);
+      webp1280.write('RIFF', 0, 'ascii');
+      webp1280.writeUInt32LE(22, 4);
+      webp1280.write('WEBP', 8, 'ascii');
+      webp1280.write('VP8X', 12, 'ascii');
+      webp1280.writeUInt32LE(10, 16);
+      // width - 1 = 1279 (24-bit LE at offset 24), height - 1 = 719 (24-bit LE at offset 27)
+      webp1280.writeUIntLE(1279, 24, 3);
+      webp1280.writeUIntLE(719, 27, 3);
+
+      await writeFile(
+        join(dir, 'index.html'),
+        '<!doctype html><html><body><img src="/assets/hero.webp" /><script type="module" src="/app.js"></script></body></html>',
+      );
+      // 900 KB compressible JS containing engine SDK fallback URL -> should NOT trigger MISSING_PRECOMPRESSION or UNAUDITED_REMOTE_ASSETS
+      const jsLine = 'const x="https://cdn.babylonjs.com/Assets/babylonLogo.png";\n';
+      await writeFile(join(dir, 'app.js'), jsLine.repeat(15000));
+      // 3 MB Wasm (< 10 MB CloudFront cap) -> should NOT trigger MISSING_PRECOMPRESSION or HTML_MISSING_WASM_PRELOAD
+      await writeFile(join(dir, 'draco.wasm'), Buffer.alloc(3 * 1024 * 1024, 0x41));
+      // 1.5 MB Unity .data (skipped by CF/CloudFront default MIME) -> SHOULD trigger MISSING_PRECOMPRESSION
+      await writeFile(join(dir, 'game.data'), Buffer.alloc(1500 * 1024, 0x42));
+      // 1024x32 thin LUT strip (~170 KB VRAM) -> should NOT trigger TEXTURE_UNCOMPRESSED_GPU
+      await writeFile(join(dir, 'assets/lut.png'), makeFakePng(1024, 32, 2, 64));
+      // Already-WebP 1280x720 DOM image -> should NOT trigger DOM_IMAGE_UNOPTIMIZED
+      await writeFile(join(dir, 'assets/hero.webp'), webp1280);
+
+      const report = await analyzeDirectory({ targetDir: dir, preset: 'mobile-ios' });
+      const rules = report.prescriptions.map((p) => `${p.rule}:${p.target}`);
+
+      expect(rules).not.toContain('MISSING_PRECOMPRESSION:app.js');
+      expect(rules).not.toContain('MISSING_PRECOMPRESSION:draco.wasm');
+      expect(rules).toContain('MISSING_PRECOMPRESSION:game.data');
+      expect(rules.some((r) => r.startsWith('HTML_MISSING_WASM_PRELOAD'))).toBe(false);
+      expect(rules.some((r) => r.includes('lut.png'))).toBe(false);
+      expect(rules.some((r) => r.includes('hero.webp'))).toBe(false);
+      expect(report.remoteAssets).toHaveLength(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

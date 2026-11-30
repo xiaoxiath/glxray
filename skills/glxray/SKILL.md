@@ -27,7 +27,7 @@ Available `--preset` targets:
   1. `VRAM_BOMB_RESIZE_AND_KTX2` / `TEXTURE_UNCOMPRESSED_GPU` / `HDR_OVERSIZED`: Highest priority for iOS Safari OOM crashes. Resize textures >2048px and use KTX2 (`uastc` for normal/roughness/alpha maps; `etc1s` for opaque albedo) or lower-resolution IBL HDR maps. For HTML/CSS `DOM_IMAGE_*` hits, resize and convert to WebP/AVIF instead of KTX2.
   2. `GLB_NO_GEOMETRY_COMPRESSION` / `GLB_HEAVY_ANIMATIONS`: Apply `gltf-transform meshopt` / `resample` to shrink mesh and animation keyframe buffers.
   3. `AUDIO_UNCOMPRESSED_WAV`: Transcode PCM `.wav` to 128 kbps `.ogg`/`.mp3`.
-  4. `DUPLICATE_ASSET_HASH` / `HTML_CRITICAL_PATH_BLOCKING` / `LARGE_UNSPLIT_JS` / `UNAUDITED_REMOTE_ASSETS`: Deduplicate identical assets, add `defer`/`type="module"`, preload large `.wasm`, lazy-load heavy modules, and audit any hardcoded remote CDN 3D/Wasm URLs listed under `remoteAssets`.
+  4. `DUPLICATE_ASSET_HASH` / `HTML_CRITICAL_PATH_BLOCKING` / `LARGE_UNSPLIT_JS` / `UNAUDITED_REMOTE_ASSETS`: Deduplicate identical assets, add `defer`/`type="module"`, lazy-load heavy modules, and audit any hardcoded remote CDN 3D/Wasm URLs listed under `remoteAssets`.
 - Re-run `npx glxray ./dist --preset <preset> --json` until `exitCode === 0`.
 
 ## Metric Caveats (Be Transparent)
