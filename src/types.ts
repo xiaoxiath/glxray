@@ -43,6 +43,7 @@ export interface TextureInfo {
   hasAlpha?: boolean;
   diskBytes: number;
   estVramBytes: number;
+  estFallbackVramBytes?: number;
   vramBpp: number;
   vramFormula: string;
   sha256?: string;
@@ -59,6 +60,8 @@ export interface GlbInfo {
   primitiveCount: number;
   vertexCount: number;
   triangleCount: number;
+  morphTargetCount: number;
+  instancingCount: number;
   animationCount: number;
   geometryDiskBytes: number;
   animationDiskBytes: number;
@@ -77,20 +80,38 @@ export interface AudioInfo {
   isUncompressedPcm: boolean;
 }
 
+export type BrotliSource = 'precompressed' | 'measured' | 'estimated-from-gzip';
+
 export interface AssetEntry {
   path: string;
   category: AssetCategory;
   diskBytes: number;
   gzipBytes: number;
   brotliBytes: number;
+  brotliSource: BrotliSource;
   hasPrecompressedBr: boolean;
   hasPrecompressedGz: boolean;
   sha256: string;
   excludedFromVram?: boolean;
   estVramBytes: number;
+  domImageMemoryBytes?: number;
   texture?: TextureInfo;
   glb?: GlbInfo;
   audio?: AudioInfo;
+}
+
+export interface UnparsedAsset {
+  path: string;
+  category: AssetCategory;
+  reason: string;
+}
+
+export interface SceneSummary {
+  name: string;
+  files: number;
+  diskBytes: number;
+  brotliBytes: number;
+  estVramBytes: number;
 }
 
 export interface HtmlFinding {
@@ -114,6 +135,7 @@ export type DetectedEngine =
   | 'unity-webgl'
   | 'godot-web'
   | 'pixi'
+  | 'phaser'
   | 'playcanvas'
   | 'generic-webgl';
 
@@ -127,6 +149,7 @@ export interface OpaqueContainerInfo {
 export interface EngineDetection {
   detected: DetectedEngine[];
   opaqueContainers: OpaqueContainerInfo[];
+  is2dOnly: boolean;
 }
 
 export type NetworkProfileName = 'fast-4g' | '4g-typical' | 'slow-4g' | 'wifi';
@@ -161,6 +184,9 @@ export interface BudgetPreset {
   name: PresetName;
   label: string;
   description: string;
+  isHeuristic: boolean;
+  sourceUrl?: string;
+  scopeNote: string;
   thresholds: BudgetThresholds;
 }
 
@@ -174,6 +200,7 @@ export interface BudgetCheck {
   failLimit?: number;
   unit: 'bytes' | 'count' | 'px' | 'ms';
   status: CheckStatus;
+  scope?: string;
   detail?: string;
 }
 
@@ -184,6 +211,9 @@ export interface Prescription {
   rule: string;
   severity: PrescriptionSeverity;
   target: string;
+  sourceTarget?: string;
+  slots?: string[];
+  prerequisites?: string[];
   title: string;
   detail: string;
   estSaveTransferBytes: number;
@@ -204,12 +234,16 @@ export interface CategorySummary {
 export interface ReportTotals {
   files: number;
   ignoredSourceMaps: number;
+  unparsedCount: number;
+  estimatedBrotliCount: number;
   diskBytes: number;
   gzipBytes: number;
   brotliBytes: number;
   estVramBytes: number;
   estTextureVramBytes: number;
   estGeometryVramBytes: number;
+  estVramFallbackMaxBytes: number;
+  estDomImageMemoryBytes: number;
   maxTextureDimension: number;
   maxSingleFileBytes: number;
   estTransferBaselineMs: number;
@@ -245,15 +279,18 @@ export interface ScanReport {
   targetDir: string;
   scanDurationMs: number;
   preset: PresetName;
+  budgetScope: string;
   network: NetworkProfile;
   status: CheckStatus;
   exitCode: 0 | 1;
   totals: ReportTotals;
   byCategory: CategorySummary[];
+  scenes?: SceneSummary[];
   budgets: BudgetCheck[];
   engines: EngineDetection;
   htmlFindings: HtmlFinding[];
   remoteAssets: RemoteAssetRef[];
+  unparsedAssets: UnparsedAsset[];
   prescriptions: Prescription[];
   assets: AssetEntry[];
   textures: TextureInfo[];
@@ -267,16 +304,20 @@ export interface CompactAgentReport {
   status: CheckStatus;
   exitCode: 0 | 1;
   preset: PresetName;
+  budgetScope: string;
   network: string;
   scanDurationMs: number;
   totals: {
     files: number;
+    unparsedCount: number;
     diskBytes: number;
     gzipBytes: number;
     brotliBytes: number;
     estVramBytes: number;
     estTextureVramBytes: number;
     estGeometryVramBytes: number;
+    estVramFallbackMaxBytes?: number;
+    estDomImageMemoryBytes?: number;
     estTransferBaselineMs: number;
   };
   budgets: {
@@ -285,7 +326,10 @@ export interface CompactAgentReport {
     actual: number;
     limit?: number;
     unit: string;
+    scope?: string;
+    detail?: string;
   }[];
+  scenes?: SceneSummary[];
   topOffenders: {
     target: string;
     kind: string;
@@ -299,12 +343,17 @@ export interface CompactAgentReport {
     rule: string;
     severity: PrescriptionSeverity;
     target: string;
+    sourceTarget?: string;
+    slots?: string[];
+    prerequisites?: string[];
     title: string;
+    detail: string;
     estSaveTransferBytes: number;
     estSaveVramBytes: number;
     estSaveTransferMs: number;
     command?: string;
   }[];
+  unparsedAssets?: UnparsedAsset[];
   remoteAssets?: {
     count: number;
     sample: { url: string; kind: RemoteAssetKind }[];
@@ -326,6 +375,10 @@ export interface CompactAgentReport {
 export interface GlxrayConfig {
   preset?: PresetName;
   network?: NetworkProfileName;
+  sourceRoot?: string;
+  mipmaps?: boolean;
+  scenes?: Record<string, string[]>;
+  entryScene?: string;
   budgets?: Partial<BudgetThresholds>;
   ignore?: string[];
   excludeFromVram?: string[];
@@ -338,6 +391,7 @@ export interface ScanOptions {
   targetDir: string;
   preset?: PresetName;
   network?: NetworkProfileName;
+  sourceRoot?: string;
   config?: GlxrayConfig;
   compareReport?: ScanReport;
   top?: number;

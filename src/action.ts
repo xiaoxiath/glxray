@@ -94,7 +94,7 @@ async function run(): Promise<void> {
   const comparePath = getInput('compare');
   const jsonOut = getInput('json-out');
   const htmlOut = getInput('html-out');
-  const failOnBudget = getInput('fail-on-budget', 'true') !== 'false';
+  const failOnBudget = getInput('fail-on-budget', 'false') === 'true';
   const commentOnPr = getInput('comment', 'true') !== 'false';
   const githubToken = getInput('github-token') || process.env.GITHUB_TOKEN || '';
 
@@ -129,14 +129,23 @@ async function run(): Promise<void> {
     await appendFile(process.env.GITHUB_STEP_SUMMARY, `${markdown}\n`, 'utf8');
   }
 
-  if (commentOnPr && githubToken) {
-    await upsertStickyPrComment(markdown, githubToken);
-  }
-
+  // Always publish outputs before attempting PR comment (fork PR tokens are read-only)
   await setOutput('status', report.status);
   await setOutput('brotli-bytes', String(report.totals.brotliBytes));
   await setOutput('vram-bytes', String(report.totals.estVramBytes));
   await setOutput('transfer-baseline-ms', String(report.totals.estTransferBaselineMs));
+
+  if (commentOnPr && githubToken) {
+    try {
+      await upsertStickyPrComment(markdown, githubToken);
+    } catch (err) {
+      process.stderr.write(
+        `::warning::glxray could not post PR comment (common on read-only fork PR tokens): ${
+          err instanceof Error ? err.message : String(err)
+        }\n`,
+      );
+    }
+  }
 
   if (failOnBudget && report.exitCode !== 0) {
     process.stderr.write(`::error::glxray budget gate failed (status=${report.status})\n`);

@@ -106,6 +106,9 @@ export function detectEngines(
   if (/PIXI\.|pixi\.js/i.test(jsSampleText) || paths.some((p) => /pixi/i.test(p))) {
     detected.add('pixi');
   }
+  if (/Phaser\.|phaser/i.test(jsSampleText) || paths.some((p) => /phaser/i.test(p))) {
+    detected.add('phaser');
+  }
   if (/PlayCanvas|pc\.Application/i.test(jsSampleText)) {
     detected.add('playcanvas');
   }
@@ -114,8 +117,18 @@ export function detectEngines(
     detected.add('generic-webgl');
   }
 
+  const has3dEngine =
+    detected.has('three') ||
+    detected.has('babylon') ||
+    detected.has('playcanvas') ||
+    detected.has('unity-webgl') ||
+    detected.has('godot-web') ||
+    assets.some((a) => a.category === 'glb');
+  const is2dOnly = !has3dEngine && (detected.has('pixi') || detected.has('phaser'));
+
   return {
     detected: Array.from(detected),
     opaqueContainers,
+    is2dOnly,
   };
 }

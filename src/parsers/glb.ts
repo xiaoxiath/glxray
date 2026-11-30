@@ -47,6 +47,7 @@ interface GltfPrimitive {
   attributes?: Record<string, number>;
   indices?: number;
   mode?: number;
+  targets?: Record<string, number>[];
   extensions?: {
     KHR_draco_mesh_compression?: { bufferView?: number };
   };
@@ -56,7 +57,16 @@ interface GltfAnimation {
   samplers?: { input?: number; output?: number }[];
 }
 
+interface GltfNode {
+  extensions?: {
+    EXT_mesh_gpu_instancing?: {
+      attributes?: Record<string, number>;
+    };
+  };
+}
+
 interface GltfJson {
+  asset?: { version?: string };
   extensionsUsed?: string[];
   extensionsRequired?: string[];
   accessors?: GltfAccessor[];
@@ -65,6 +75,7 @@ interface GltfJson {
   textures?: GltfTexture[];
   materials?: GltfMaterial[];
   meshes?: { primitives?: GltfPrimitive[] }[];
+  nodes?: GltfNode[];
   animations?: GltfAnimation[];
 }
 
@@ -198,6 +209,8 @@ function inspectGltfJson(
   let primitiveCount = 0;
   let vertexCount = 0;
   let triangleCount = 0;
+  let morphTargetCount = 0;
+  let instancingCount = 0;
   const geomAccessorIndices = new Set<number>();
   const geomBufferViewIndices = new Set<number>();
 
@@ -225,10 +238,28 @@ function inspectGltfJson(
         geomAccessorIndices.add(accIdx);
       }
 
+      // Morph targets (facial expressions / blendshapes — significant GPU buffer footprint)
+      for (const target of prim.targets ?? []) {
+        morphTargetCount++;
+        for (const accIdx of Object.values(target)) {
+          geomAccessorIndices.add(accIdx);
+        }
+      }
+
       const dracoBv = prim.extensions?.KHR_draco_mesh_compression?.bufferView;
       if (dracoBv !== undefined) {
         geomBufferViewIndices.add(dracoBv);
       }
+    }
+  }
+
+  // EXT_mesh_gpu_instancing instance transform buffers
+  for (const node of json.nodes ?? []) {
+    const instAttrs = node.extensions?.EXT_mesh_gpu_instancing?.attributes;
+    if (!instAttrs) continue;
+    instancingCount++;
+    for (const accIdx of Object.values(instAttrs)) {
+      geomAccessorIndices.add(accIdx);
     }
   }
 
@@ -341,6 +372,8 @@ function inspectGltfJson(
     primitiveCount,
     vertexCount,
     triangleCount,
+    morphTargetCount,
+    instancingCount,
     animationCount: animations.length,
     geometryDiskBytes,
     animationDiskBytes,
@@ -360,17 +393,19 @@ export function parseGlbBuffer(buf: Uint8Array, relPath: string): GlbInfo | null
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const magic = view.getUint32(0, true);
   const version = view.getUint32(4, true);
+  const declaredLength = view.getUint32(8, true);
   if (magic !== GLB_MAGIC || version !== 2) return null;
+  if (declaredLength < 20 || declaredLength > buf.byteLength) return null;
 
   let offset = 12;
   let jsonChunk: GltfJson | null = null;
   let binChunk: Uint8Array | null = null;
 
-  while (offset + 8 <= buf.byteLength) {
+  while (offset + 8 <= declaredLength) {
     const chunkLength = view.getUint32(offset, true);
     const chunkType = view.getUint32(offset + 4, true);
     offset += 8;
-    if (offset + chunkLength > buf.byteLength) break;
+    if (offset + chunkLength > declaredLength) return null;
 
     if (chunkType === CHUNK_TYPE_JSON && !jsonChunk) {
       try {

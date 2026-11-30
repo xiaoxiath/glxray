@@ -69,9 +69,23 @@ export function renderTerminalReport(report: ScanReport, top = 8): string {
     `  ${padEnd('Static Asset VRAM', 20)} ${pc.bold(padEnd(formatBytes(totals.estVramBytes), 12))} ${
       vramBudget ? statusBadge(vramBudget.status) : ''
     }  ${pc.dim(
-      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)} (excl. RenderTargets)`,
+      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)} (scope: ${report.budgetScope}; excl. RenderTargets)`,
     )}`,
   );
+  if (totals.estDomImageMemoryBytes > 0) {
+    lines.push(
+      `  ${padEnd('DOM Image RAM', 20)} ${pc.bold(padEnd(formatBytes(totals.estDomImageMemoryBytes), 12))} ${pc.dim(
+        '(HTML/CSS <img> bitmap decode; excluded from WebGL VRAM)',
+      )}`,
+    );
+  }
+  if (report.unparsedAssets.length > 0) {
+    lines.push(
+      `  ${padEnd('Unparsed Assets', 20)} ${pc.yellow(padEnd(`${report.unparsedAssets.length} file(s)`, 12))} ${pc.yellow('⚠ WARN')}  ${pc.dim(
+        report.unparsedAssets.slice(0, 2).map((u) => u.path).join(', '),
+      )}`,
+    );
+  }
 
   // Additional budget rows (file count, single file, texture dim, PR regression)
   const extraBudgets = report.budgets.filter(
@@ -138,8 +152,21 @@ export function renderTerminalReport(report: ScanReport, top = 8): string {
     }
   }
 
+  // Scene breakdown if configured
+  if (report.scenes && report.scenes.length > 0) {
+    lines.push('');
+    lines.push(pc.bold('  SCENES BREAKDOWN'));
+    for (const s of report.scenes) {
+      lines.push(
+        `  ${padEnd(s.name, 16)} ${padEnd(formatBytes(s.brotliBytes), 10)} br  ${pc.magenta(
+          `VRAM ${formatBytes(s.estVramBytes)}`,
+        )}  ${pc.dim(`(${s.files} files)`)}`,
+      );
+    }
+  }
+
   // Top VRAM offenders (textures)
-  const topTextures = report.textures.slice(0, Math.min(top, 5));
+  const topTextures = report.textures.filter((t) => t.slot !== 'dom-image').slice(0, Math.min(top, 5));
   if (topTextures.length > 0) {
     lines.push('');
     lines.push(pc.bold('  TOP GPU VRAM TEXTURES (Disk -> GPU Expansion)'));

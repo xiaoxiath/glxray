@@ -6,12 +6,13 @@ import type {
   CheckStatus,
   FileDelta,
   GlxrayConfig,
+  PresetName,
   ReportDiff,
   ReportTotals,
   ScanReport,
+  SceneSummary,
 } from '../types.js';
 import { BUDGET_PRESETS } from './presets.js';
-import type { PresetName } from '../types.js';
 
 function checkLimit(
   metric: string,
@@ -20,6 +21,7 @@ function checkLimit(
   unit: BudgetCheck['unit'],
   warnLimit?: number,
   failLimit?: number,
+  scope?: string,
   detail?: string,
 ): BudgetCheck {
   let status: CheckStatus = 'pass';
@@ -36,6 +38,7 @@ function checkLimit(
     failLimit,
     unit,
     status,
+    scope,
     detail,
   };
 }
@@ -45,12 +48,17 @@ export function evaluateBudgets(
   presetName: PresetName,
   config?: GlxrayConfig,
   diff?: ReportDiff,
-): { budgets: BudgetCheck[]; status: CheckStatus; exitCode: 0 | 1 } {
-  const baseThresholds = BUDGET_PRESETS[presetName].thresholds;
+  entryScene?: SceneSummary,
+): { budgets: BudgetCheck[]; status: CheckStatus; exitCode: 0 | 1; budgetScope: string } {
+  const preset = BUDGET_PRESETS[presetName];
   const t: BudgetThresholds = {
-    ...baseThresholds,
+    ...preset.thresholds,
     ...(config?.budgets ?? {}),
   };
+
+  const scope = entryScene ? `scene:${entryScene.name}` : 'full-directory';
+  const transferActual = entryScene ? entryScene.brotliBytes : totals.brotliBytes;
+  const vramActual = entryScene ? entryScene.estVramBytes : totals.estVramBytes;
 
   const budgets: BudgetCheck[] = [];
 
@@ -59,10 +67,14 @@ export function evaluateBudgets(
       checkLimit(
         'brotliTransfer',
         'Brotli Transfer',
-        totals.brotliBytes,
+        transferActual,
         'bytes',
         t.transferWarnBytes,
         t.transferFailBytes,
+        scope,
+        !entryScene && totals.files > 10
+          ? 'Measured across full directory (configure scenes/entryScene for lazy-loaded games)'
+          : undefined,
       ),
     );
   }
@@ -72,12 +84,13 @@ export function evaluateBudgets(
       checkLimit(
         'estVram',
         'Est. Static Asset VRAM',
-        totals.estVramBytes,
+        vramActual,
         'bytes',
         t.vramWarnBytes,
         t.vramFailBytes,
-        totals.estVramBytes > (t.vramFailBytes ?? Infinity)
-          ? 'Static texture/geometry VRAM exceeds mobile safety budget (excludes runtime RenderTargets/FBOs)'
+        scope,
+        vramActual > (t.vramFailBytes ?? Infinity)
+          ? `Static texture/geometry VRAM exceeds ${preset.isHeuristic ? 'heuristic ' : ''}budget (excludes runtime RenderTargets/FBOs)`
           : undefined,
       ),
     );
@@ -85,7 +98,15 @@ export function evaluateBudgets(
 
   if (t.diskFailBytes !== undefined) {
     budgets.push(
-      checkLimit('diskSize', 'Total Disk Size', totals.diskBytes, 'bytes', undefined, t.diskFailBytes),
+      checkLimit(
+        'diskSize',
+        'Total Disk Size',
+        totals.diskBytes,
+        'bytes',
+        undefined,
+        t.diskFailBytes,
+        'full-directory',
+      ),
     );
   }
 
@@ -98,13 +119,22 @@ export function evaluateBudgets(
         'bytes',
         undefined,
         t.maxSingleFileBytes,
+        'full-directory',
       ),
     );
   }
 
   if (t.maxFiles !== undefined) {
     budgets.push(
-      checkLimit('fileCount', 'Total File Count', totals.files, 'count', undefined, t.maxFiles),
+      checkLimit(
+        'fileCount',
+        'Total File Count',
+        totals.files,
+        'count',
+        undefined,
+        t.maxFiles,
+        'full-directory',
+      ),
     );
   }
 
@@ -117,6 +147,7 @@ export function evaluateBudgets(
         'px',
         t.maxTextureDimension,
         undefined,
+        'full-directory',
         totals.maxTextureDimension > t.maxTextureDimension
           ? `Textures above ${t.maxTextureDimension}px risk slow upload & OOM on mobile`
           : undefined,
@@ -133,11 +164,29 @@ export function evaluateBudgets(
         'ms',
         undefined,
         t.maxTransferBaselineMs,
+        scope,
       ),
     );
   }
 
-  // Optional PR regression gates
+  // PR regression gates: NEVER silently pass if regression thresholds are configured without --compare!
+  const hasRegressionGate =
+    config?.maxTransferRegressionBytes !== undefined ||
+    config?.maxVramRegressionBytes !== undefined;
+
+  if (hasRegressionGate && !diff) {
+    budgets.push({
+      metric: 'compareBaselineMissing',
+      label: 'PR Regression Baseline',
+      actual: 0,
+      unit: 'count',
+      status: 'fail',
+      scope: 'pr-diff',
+      detail:
+        'Regression budget configured (maxTransferRegressionBytes / maxVramRegressionBytes), but no --compare baseline report was supplied.',
+    });
+  }
+
   if (diff && config?.maxTransferRegressionBytes !== undefined) {
     budgets.push(
       checkLimit(
@@ -147,6 +196,7 @@ export function evaluateBudgets(
         'bytes',
         undefined,
         config.maxTransferRegressionBytes,
+        'pr-diff',
         diff.brotliDeltaBytes > config.maxTransferRegressionBytes
           ? `Transfer grew by +${formatBytes(diff.brotliDeltaBytes)} vs base`
           : undefined,
@@ -163,8 +213,9 @@ export function evaluateBudgets(
         'bytes',
         undefined,
         config.maxVramRegressionBytes,
+        'pr-diff',
         diff.vramDeltaBytes > config.maxVramRegressionBytes
-          ? `Est. GPU VRAM grew by +${formatBytes(diff.vramDeltaBytes)} vs base`
+          ? `Est. Static Asset VRAM grew by +${formatBytes(diff.vramDeltaBytes)} vs base`
           : undefined,
       ),
     );
@@ -175,7 +226,7 @@ export function evaluateBudgets(
   const status: CheckStatus = hasFail ? 'fail' : hasWarn ? 'warn' : 'pass';
   const exitCode: 0 | 1 = hasFail ? 1 : 0;
 
-  return { budgets, status, exitCode };
+  return { budgets, status, exitCode, budgetScope: scope };
 }
 
 export function computeReportDiff(

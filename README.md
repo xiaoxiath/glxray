@@ -1,92 +1,89 @@
 # glxray
 
-**Static X-ray for WebGL, Three.js & Web Game builds.**  
-Catches hidden iOS GPU VRAM bombs, uncompressed GLB meshes & animation tracks, audio bloat, and platform budget regressions in **< 2 seconds** — with **zero headless browser, zero GPU runner requirements, and zero cloud uploads**.
+**Fast, deterministic PR regression guard & static X-ray for WebGL, Three.js, Babylon.js & HTML5 Web Game builds.**  
+Inspects local `dist/` folders in **< 2 seconds** — with **zero headless browser, zero GPU runner requirements, and only 3 zero-dependency runtime packages** (`image-size`, `ktx-parse`, `picocolors`).
 
 ```bash
-npx glxray ./dist --preset mobile-ios
+npx glxray ./dist --preset mobile-ios --source-root public
 ```
 
-## Real-World Eye-Opener: Iconic Public 3D Models
+## Where `glxray` Fits (and Where It Doesn't)
 
-Scanned directly from official [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) and [Three.js Examples](https://github.com/mrdoob/three.js) in **0.54 seconds** (`node benchmarks/run.mjs`):
+Generic bundle tools (`size-limit`, `compressed-size-action`) cannot see inside `.glb` models or calculate GPU texture expansion (e.g., a 1.4 MB 4K JPG inside a `.glb` expands to **85.3 MB** of decoded RGBA8+mipmap GPU memory). Browser profilers are flaky on GPU-less CI runners and require a live URL.
 
-| Public Model | Disk Size | Brotli Transfer | Est. Static Asset VRAM\*\* | Hidden Expansion Highlight |
-| :--- | ---: | ---: | ---: | :--- |
-| **`DamagedHelmet.glb`** | 3.60 MB | 3.21 MB | **107.2 MB** (`29.8×`) | 95.2 KB emissive JPG → **21.33 MB VRAM** (`229×`) |
-| **`LittlestTokyo.glb`** *(Draco)* | 3.94 MB | 3.44 MB | **108.1 MB** (`27.4×`) | 1.41 MB 4K JPG → **85.33 MB VRAM** (`60.5×`) |
-| **`DragonAttenuation.glb`** | 6.11 MB | 3.78 MB | **48.21 MB** (`7.9×`) | **2.5 KB** 2K PNG → **21.33 MB VRAM** (`8,916×`!) |
-| **`ChronographWatch.glb`** | 7.10 MB | 5.65 MB | **72.25 MB** (`10.2×`) | 3× 2K PNGs → **64.0 MB VRAM** |
-| **`MosquitoInAmber.glb`** | 23.11 MB | 22.57 MB | **235.7 MB** (`10.2×`) | 2× 4K textures → **170.7 MB VRAM** |
-| **Combined 5-Model Scene** | 43.85 MB | 38.65 MB | **571.5 MB 🔴 FAIL** | Exceeds 256 MB mobile-ios static texture budget (`2.2×`) |
+- **Best fit**: PR asset regression checks and pre-release audits for Three.js / R3F / Babylon.js / PixiJS / H5 projects whose models, textures, and audio ship inside `dist/`.
+- **Not a live GPU profiler**: Runtime `renderer.info`, Safari/Chrome memory profiling, RenderTargets/FBOs, draw calls, and shader compilation still belong to runtime browser tests. `glxray` is the fast, deterministic **static front gate** in CI.
 
-### Verified Before / After (`MosquitoInAmber.glb` + `DamagedHelmet.glb`)
+## Real-World Benchmark: Public Khronos & Three.js Models
 
-Running `glxray`'s prescribed `gltf-transform resize` + `meshopt` commands (even *before* KTX2 texture compression):
+Scanned directly from official [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) and [Three.js Examples](https://github.com/mrdoob/three.js) (`node benchmarks/run.mjs`) — **0.00% byte error** vs `@gltf-transform/cli inspect --format=csv`:
 
-| Metric | Before | After | Real Measured Delta (`--compare`) |
+| Single Public Model | Scan Time | Disk Size | Brotli Transfer | Est. Static Asset VRAM\*\* | Hidden Expansion Highlight |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`DamagedHelmet.glb`** | 105 ms | 3.60 MB | 3.21 MB | **107.2 MB** (`29.8×`) | 95.2 KB emissive JPG → **21.33 MB VRAM** (`229×`) |
+| **`LittlestTokyo.glb`** *(Draco)* | 103 ms | 3.94 MB | 3.44 MB | **108.1 MB** (`27.4×`) | 1.41 MB 4K JPG → **85.33 MB VRAM** (`60.5×`) |
+| **`DragonAttenuation.glb`** | 207 ms | 6.11 MB | 3.78 MB | **48.21 MB** (`7.9×`) | **2.5 KB** 2K PNG → **21.33 MB VRAM** (`8,916×`) |
+| **`ChronographWatch.glb`** | 222 ms | 7.10 MB | 5.65 MB | **72.25 MB** (`10.2×`) | 3× 2K PNGs → **64.0 MB VRAM** |
+| **`MosquitoInAmber.glb`** | 489 ms | 23.11 MB | 22.57 MB | **235.7 MB** (`10.2×`) | 2× 4K textures → **170.7 MB VRAM** |
+
+### Empirical Before / After (`MosquitoInAmber.glb` + `DamagedHelmet.glb`)
+
+Running `gltf-transform resize` + `meshopt` (without KTX2 yet):
+
+| Metric | Before | After | Measured Delta (`--compare`) |
 | :--- | ---: | ---: | ---: |
 | **Disk Size** | 26.71 MB | 11.63 MB | **-15.08 MB (-56%)** |
-| **Brotli Transfer** | 25.78 MB 🔴 | 11.52 MB 🟡 | **-14.26 MB (-55%)** |
-| **Est. Static Asset VRAM**\*\* | 342.9 MB 🔴 | **134.0 MB 🟢** | **-208.8 MB (-61%)** |
+| **Brotli Transfer** | 25.78 MB | 11.52 MB | **-14.26 MB (-55%)** |
+| **Est. Static Asset VRAM**\*\* | 342.9 MB | **134.0 MB** | **-208.8 MB (-61%)** |
 | **Est. 4G Transfer Baseline**\* | 21.8s | 9.8s | **-12.0s** |
 
-*(Add KTX2 UASTC/ETC1S to drop VRAM another ~4× down to ~35 MB.)*
+*(Adding KTX2 UASTC/ETC1S requires `KTX-Software` (`toktx`) + runtime `KTX2Loader` and further cuts static texture VRAM by ~4×.)*
 
-## Why `glxray`?
+## Key Capabilities (`v0.2.0`)
 
-A `dist/` folder that looks like **12 MB on disk** can explode to **340+ MB of GPU VRAM** when PNG/JPG/WebP textures (especially those buried inside `.glb` files) decode into uncompressed `RGBA8 + mipmaps` on mobile GPUs — silently triggering iOS Safari / WKWebView Jetsam crashes.
+- **Three Ledgers + Explicit Gaps**: Disk Size, real Brotli/Gzip Transfer Size (with `.gz`-only estimate tracking), and **Est. Static Asset VRAM** — plus explicit `unparsedAssets` reporting (corrupt/truncated GLBs are never silently counted as `0 B`) and separate `DOM Image RAM` tracking (HTML/CSS `<img>` images do not inflate WebGL VRAM).
+- **Zero-Crash GLB / glTF 2.0 Static Parser**: Reads Draco, Meshopt, KTX2, WebP, material slots, `primitive.targets` (morph targets), `EXT_mesh_gpu_instancing`, and `animations[]` keyframe buffers without loading Draco WASM decoders.
+- **Merged Per-GLB Optimization Pipeline (`--slots`)**: Emits **one non-conflicting command chain per GLB** (`resize` → `uastc --slots` for normal/metallicRoughness/occlusion → `etc1s --slots` for opaque baseColor/emissive → `resample`/`meshopt`), with explicit prerequisites and `--source-root` mapping back to source directories.
+- **Scene-Scoped Budgets (`scenes` / `entryScene`)**: Group multi-level or lazy-loaded builds in `glxray.config.json` so initial-load budgets evaluate your active boot scene instead of penalizing Level 5 assets.
+- **Engine-Aware Mipmaps & KTX2 Fallback Range**: Automatically disables 3D mipmap assumptions on 2D-only PixiJS/Phaser builds and reports the 32 bpp RGBA8 fallback upper bound when KTX2 textures are present.
+- **Offline Remote CDN Detection**: Flags hardcoded remote 3D/Wasm URLs (`UNAUDITED_REMOTE_ASSETS`) in JS/HTML/JSON without making network requests.
+- **Single-File Offline HTML Treemap (`--html`)** + **Safe GitHub Action PR Gate (`xiaoxiath/glxray@v0`)** + **Compact AI Agent `--json` (~2–4 KB) & `SKILL.md`**.
 
-- Generic bundle tools (`size-limit`, `compressed-size-action`) cannot inspect `.glb` internals or GPU VRAM expansion.
-- Browser-based profilers require a live public URL and flake on GPU-less CI runners.
-- **`glxray` runs 100% locally on your `dist/` folder in < 2 seconds with only 3 zero-dependency runtime packages.**
+## Platform Presets & Sources
 
-## What It Audits
+| Preset | Transfer (Warn / Fail) | Static VRAM (Warn / Fail) | Classification & Reference |
+| :--- | :--- | :--- | :--- |
+| `mobile-ios` *(default)* | 8 MB / 15 MB | 180 MB / 256 MB | **Community heuristic** (iOS Jetsam limits total unified process memory, not GPU VRAM alone) |
+| `youtube-playables` | 15 MB / 30 MB | 200 MB / 300 MB *(heuristic)* | [YouTube Playables Technical Requirements](https://developers.google.com/youtube/gaming/playables/certification/requirements_stability) (`<30 MiB` initial to `gameReady`, `<=30 MB` single file, `<=250 MB` total) |
+| `crazygames-mobile` | 15 MB / 20 MB | 200 MB / 300 MB *(heuristic)* | [CrazyGames Technical Requirements](https://docs.crazygames.com/requirements/technical/) (`<=20 MB` mobile homepage, `<=250 MB` total, `<=1,500` files) |
+| `poki` | 5 MB / 8 MB | 180 MB / 256 MB *(heuristic)* | [Poki Technical Requirements](https://sdk.poki.com/technical-requirements.html) (fast time-to-play target) |
+| `playable-ad` | 2 MB / 5 MB | 64 MB / 128 MB | **Community heuristic** (ad-network payload ceiling) |
 
-- **Three Ledgers in One View**
-  1. **Disk Size** (merges companion `.br`/`.gz` artifacts; ignores `.map` source maps by default)
-  2. **Transfer Size** (real Brotli + Gzip + transparent pure-network transfer baseline)
-  3. **Est. GPU VRAM** (standalone + GLB-embedded textures + GLB geometry buffers)
-- **Zero-Crash GLB / glTF 2.0 Static Parser**: Inspects `KHR_draco_mesh_compression`, `EXT_meshopt_compression`, `KHR_texture_basisu`, `EXT_texture_webp`, material slots (`normal`, `baseColor`, `metallicRoughness`), embedded textures, and animation keyframe buffers (`animations[]`) without loading Draco WASM decoders.
-- **5 Built-in Platform Presets**: `mobile-ios`, `youtube-playables`, `crazygames-mobile`, `poki`, `playable-ad`.
-- **High-Signal Per-File Prescriptions**: Exact MB / VRAM savings with copyable `gltf-transform`, `toktx`, and `ffmpeg` commands — automatically distinguishes HTML/CSS DOM images (recommends WebP resize instead of KTX2), avoids noisy alerts on CDN-compressed `.js`/`.wasm` or thin LUT strips, and flags hardcoded remote CDN 3D/Wasm URLs (`UNAUDITED_REMOTE_ASSETS`) offline.
-- **Single-File Offline HTML Report (`--html`)**: Interactive Squarified Treemap with one-click **`Est. GPU VRAM` ⇄ `Transfer (Brotli)` ⇄ `Disk`** switching, zero external CDN links.
-- **GitHub Action PR Gate**: Zero-install bundled Node action posting Sticky PR Comments with file-by-file Transfer & VRAM deltas (`--compare`).
-- **AI Coding Agent Ready**: Token-friendly compact `--json` output, semantic exit codes (`0` pass, `1` budget fail, `2` error), and bundled `skills/glxray/SKILL.md` (`npx glxray skill`).
+## Transparent Math & Caveats
 
-## Transparent Math & Honest Caveats
+- **\*Transfer time (`estTransferBaselineMs`)** is strictly a **pure network transfer baseline** (`bytes * 8 / bandwidth + RTT`) and excludes JS/Wasm parsing, HTTP/2 concurrency variance, and GPU shader compilation.
+- **\*\*Est. Static Asset VRAM (`estVramBytes`)** estimates decoded texture + geometry buffers only (RGBA8 + mipmaps for 3D uncompressed textures; non-mipmapped RGBA8 for 2D Pixi/Phaser; exact block sum for KTX2 UASTC 8 bpp / ETC1S 4 bpp mobile or up to 8 bpp BC7 desktop; RGBA16F for HDR/EXR). It is **not** live device peak VRAM — runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and dynamic allocations add on top.
+- **Unity WebGL `.data` / Godot `.pck`**: v0.2 audits outer compression & platform budgets without unpacking proprietary engine containers.
 
-| Asset Type | GPU VRAM Formula | Reference Size |
-| :--- | :--- | :--- |
-| **PNG / JPG / WebP / AVIF** | Exact sum of `RGBA8` (4 B/px, 32 bpp) across full mip chain (`~1.333×` base) | 2K = **21.33 MB**, 4K = **85.33 MB** |
-| **KTX2 UASTC** | Exact block sum (`4×4`, 16 B/block = **8 bpp**, ASTC 4×4 / BC7) across `levelCount` | 2K = **5.33 MB**, 4K = **21.33 MB** |
-| **KTX2 ETC1S** | Exact block sum (`4×4`, **4 bpp** opaque ETC2/BC1; **8 bpp** with alpha) | 2K opaque = **2.67 MB** |
-| **HDR / EXR** | `RGBA16F` HalfFloat base (8 B/px, 64 bpp; +PMREM note if used as envMap) | 4K×2K = **64.0 MB** |
+## Configuration (`glxray.config.json`)
 
-- **\*Transfer time (`estTransferBaselineMs`)** is strictly a **pure network transfer baseline** (`bytes * 8 / bandwidth + RTT`) and explicitly excludes JS/Wasm parse, instantiation, HTTP/2 concurrency variance, and GPU shader compilation.
-- **Static Asset VRAM (`estVramBytes`)** is a **static texture & geometry memory estimate** assuming non-icon assets in `dist/` are decoded together (favicons / OG / PWA icons are excluded automatically). It is **not** a live device peak VRAM profiler — runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, PMREM cubemaps, and dynamically generated textures add on top of this static baseline.
-- **Unity WebGL `.data` / Godot `.pck`**: v0.1 checks outer delivery compression and platform budgets without unpacking proprietary engine containers.
-
-## Quick Usage
-
-```bash
-# Terminal report with iOS Safari / WKWebView budget
-npx glxray ./dist --preset mobile-ios
-
-# Generate single-file offline interactive HTML Treemap
-npx glxray ./dist --html glxray-report.html
-
-# Compare against main branch baseline JSON (PR diff)
-npx glxray ./dist --compare base-report.json --out pr-report.json --markdown pr-comment.md
-
-# Token-friendly JSON gate for AI Coding Agents
-npx glxray ./dist --preset youtube-playables --json
-
-# Print bundled AI Coding Agent SKILL.md
-npx glxray skill
+```json
+{
+  "preset": "mobile-ios",
+  "sourceRoot": "public",
+  "entryScene": "boot",
+  "scenes": {
+    "boot": ["index.html", "assets/index-*.js", "models/lobby.glb"],
+    "level-1": ["models/level1/**"]
+  },
+  "maxVramRegressionBytes": 20971520,
+  "maxTransferRegressionBytes": 1048576
+}
 ```
 
-## GitHub Action
+## GitHub Action (PR Diff + Regression Gate)
+
+`fail-on-budget` defaults to `false` (advisory Sticky PR Comments; fork PR read-only tokens degrade cleanly to a warning without failing outputs). For PR diff regression gates, save a baseline report on `main` (or build base + PR in one job) and pass `compare`:
 
 ```yaml
 name: WebGL Build Audit
@@ -96,6 +93,7 @@ jobs:
   glxray:
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +105,7 @@ jobs:
         with:
           dir: ./dist
           preset: mobile-ios
+          # Optional: pass compare: base-report.json and fail-on-budget: 'true' for hard PR gates
           html-out: glxray-report.html
 ```
 

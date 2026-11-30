@@ -39,9 +39,9 @@ inputs:
     required: false
     default: 'true'
   fail-on-budget:
-    description: 'Fail the workflow step when hard budget thresholds are exceeded'
+    description: 'Fail the workflow step when hard budget or regression thresholds are exceeded (default false for advisory PR alerts)'
     required: false
-    default: 'true'
+    default: 'false'
   github-token:
     description: 'GitHub token for posting sticky PR comments'
     required: false

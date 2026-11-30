@@ -24,7 +24,7 @@ export function renderMarkdownReport(report: ScanReport, top = 8): string {
     STICKY_COMMENT_MARKER,
     `### 🩻 glxray Build Audit — ${statusEmoji(report.status)}`,
     '',
-    `> **Preset**: \`${report.preset}\` · **Network**: \`${report.network.label}\` · **Files**: ${totals.files} · **Scan**: ${(report.scanDurationMs / 1000).toFixed(2)}s`,
+    `> **Preset**: \`${report.preset}\` · **Scope**: \`${report.budgetScope}\` · **Network**: \`${report.network.label}\` · **Files**: ${totals.files} · **Scan**: ${(report.scanDurationMs / 1000).toFixed(2)}s`,
     '',
     '| Metric | Current | Delta vs Base | Budget | Status |',
     '| :--- | ---: | ---: | ---: | :---: |',
@@ -95,6 +95,16 @@ export function renderMarkdownReport(report: ScanReport, top = 8): string {
       lines.push('```');
       lines.push('</details>');
     }
+  }
+
+  if (report.unparsedAssets.length > 0) {
+    lines.push('');
+    lines.push(
+      `> ⚠️ **Unparsed Assets**: ${report.unparsedAssets.length} file(s) failed header parsing (\`${report.unparsedAssets
+        .slice(0, 3)
+        .map((u) => escapePipe(u.path))
+        .join('`, `')}\`) — their VRAM is excluded from totals.`,
+    );
   }
 
   if (report.remoteAssets.length > 0) {

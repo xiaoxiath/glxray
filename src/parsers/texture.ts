@@ -249,6 +249,7 @@ export interface AnalyzeTextureInput {
   slot?: TextureSlot;
   embeddedIn?: string;
   computeHash?: boolean;
+  withMipmaps?: boolean;
 }
 
 export function analyzeTextureBuffer(input: AnalyzeTextureInput): TextureInfo | null {
@@ -328,6 +329,7 @@ export function analyzeTextureBuffer(input: AnalyzeTextureInput): TextureInfo | 
           faces,
           layers,
         );
+        const fallbackRgba = calcUncompressedVramBytes(width, height, 4, mipLevels > 1, faces, layers).bytes;
         return {
           name,
           sourcePath,
@@ -343,8 +345,9 @@ export function analyzeTextureBuffer(input: AnalyzeTextureInput): TextureInfo | 
           hasAlpha,
           diskBytes: buf.byteLength,
           estVramBytes,
+          estFallbackVramBytes: fallbackRgba,
           vramBpp: 8,
-          vramFormula: `KTX2 UASTC -> ASTC4x4/BC7 (8 bpp, ${mipLevels} mips)`,
+          vramFormula: `KTX2 UASTC -> ASTC4x4/BC7 (8 bpp, ${mipLevels} mips; RGBA8 fallback ${Math.round(fallbackRgba / 1048576)}MB)`,
           sha256,
         };
       }
@@ -362,6 +365,7 @@ export function analyzeTextureBuffer(input: AnalyzeTextureInput): TextureInfo | 
         faces,
         layers,
       );
+      const fallbackRgba = calcUncompressedVramBytes(width, height, 4, mipLevels > 1, faces, layers).bytes;
       return {
         name,
         sourcePath,
@@ -377,10 +381,11 @@ export function analyzeTextureBuffer(input: AnalyzeTextureInput): TextureInfo | 
         hasAlpha,
         diskBytes: buf.byteLength,
         estVramBytes,
+        estFallbackVramBytes: fallbackRgba,
         vramBpp: bpp,
         vramFormula: hasAlpha
-          ? `KTX2 ETC1S+alpha -> ETC2_RGBA/ASTC4x4 (8 bpp, ${mipLevels} mips)`
-          : `KTX2 ETC1S -> ETC2_RGB/BC1 (4 bpp, ${mipLevels} mips)`,
+          ? `KTX2 ETC1S+alpha -> ETC2_RGBA/BC7/ASTC4x4 (8 bpp, ${mipLevels} mips)`
+          : `KTX2 ETC1S -> ETC2/BC1 (4 bpp mobile; up to 8 bpp BC7 desktop, ${mipLevels} mips)`,
         sha256,
       };
     } catch {
@@ -445,7 +450,8 @@ export function analyzeTextureBuffer(input: AnalyzeTextureInput): TextureInfo | 
     // SVG is vector / DOM-rendered, not a raster GPU texture unless rasterized
     if (dim.type === 'svg') return null;
 
-    const { bytes, mipLevels } = calcUncompressedVramBytes(dim.width, dim.height, 4, true);
+    const useMips = input.withMipmaps !== false;
+    const { bytes, mipLevels } = calcUncompressedVramBytes(dim.width, dim.height, 4, useMips);
     const fmt = (dim.type ?? ext) || 'image';
     const hasAlpha = fmt === 'png' ? detectPngAlpha(buf) : fmt === 'jpg' || fmt === 'jpeg' ? false : undefined;
 
@@ -465,7 +471,9 @@ export function analyzeTextureBuffer(input: AnalyzeTextureInput): TextureInfo | 
       diskBytes: buf.byteLength,
       estVramBytes: bytes,
       vramBpp: 32,
-      vramFormula: `RGBA8 + ${mipLevels} mips (32 bpp × ~1.333)`,
+      vramFormula: useMips
+        ? `RGBA8 + ${mipLevels} mips (32 bpp × ~1.333)`
+        : 'RGBA8 base only (32 bpp, no mipmaps)',
       sha256,
     };
   } catch {

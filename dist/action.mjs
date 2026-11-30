@@ -173,8 +173,10 @@ var NETWORK_PROFILES = {
 var BUDGET_PRESETS = {
   "mobile-ios": {
     name: "mobile-ios",
-    label: "Mobile iOS Safari / WKWebView",
-    description: "Guards against iOS Jetsam VRAM OOM crashes and sluggish mobile first load.",
+    label: "Mobile iOS Safari / WKWebView (Heuristic)",
+    description: "Community safety heuristic (not an official Apple spec; iOS Jetsam limits total unified process memory).",
+    isHeuristic: true,
+    scopeNote: "For multi-level or lazy-loaded apps, configure scenes + entryScene in glxray.config.json so budgets evaluate active scene memory instead of the entire dist/ directory.",
     thresholds: {
       transferWarnBytes: 8 * MB,
       transferFailBytes: 15 * MB,
@@ -186,7 +188,10 @@ var BUDGET_PRESETS = {
   "youtube-playables": {
     name: "youtube-playables",
     label: "YouTube Playables",
-    description: "Enforces YouTube Playables hard limits (<30 MiB initial, <=30 MB single file, <=250 MB total).",
+    description: "YouTube Playables certification limits (<30 MiB initial load to gameReady, <=30 MB single file, <=250 MB total bundle).",
+    isHeuristic: false,
+    sourceUrl: "https://developers.google.com/youtube/gaming/playables/certification/requirements_stability",
+    scopeNote: "YouTube measures initial bundle size until gameReady; configure entryScene in glxray.config.json if your build includes lazy-loaded levels.",
     thresholds: {
       transferWarnBytes: 15 * MB,
       transferFailBytes: 30 * MB,
@@ -200,7 +205,10 @@ var BUDGET_PRESETS = {
   "crazygames-mobile": {
     name: "crazygames-mobile",
     label: "CrazyGames Mobile Homepage",
-    description: "Enforces CrazyGames mobile homepage cap (<=20 MB initial, <=250 MB total, <=1,500 files).",
+    description: "CrazyGames technical requirements (<=20 MB mobile homepage initial download, <=250 MB total bundle, <=1,500 files).",
+    isHeuristic: false,
+    sourceUrl: "https://docs.crazygames.com/requirements/technical/",
+    scopeNote: "Applies to initial download; configure entryScene in glxray.config.json for streamed/lazy levels.",
     thresholds: {
       transferWarnBytes: 15 * MB,
       transferFailBytes: 20 * MB,
@@ -213,8 +221,11 @@ var BUDGET_PRESETS = {
   },
   poki: {
     name: "poki",
-    label: "Poki Web Games",
-    description: "Targets fast sub-8s loading (~5-8 MB initial payload) to prevent player bounce.",
+    label: "Poki Web Games (Advisory)",
+    description: "Poki loading best-practice targets (~5-8 MB initial payload for fast time-to-play; VRAM limits are heuristic).",
+    isHeuristic: true,
+    sourceUrl: "https://sdk.poki.com/technical-requirements.html",
+    scopeNote: "Configure entryScene in glxray.config.json if non-initial levels are loaded lazily.",
     thresholds: {
       transferWarnBytes: 5 * MB,
       transferFailBytes: 8 * MB,
@@ -226,8 +237,10 @@ var BUDGET_PRESETS = {
   },
   "playable-ad": {
     name: "playable-ad",
-    label: "HTML5 Playable Ad",
-    description: "Strict ad-network payload budget (<=5 MB, <=128 MB VRAM, max 1024px textures).",
+    label: "HTML5 Playable Ad (Heuristic)",
+    description: "Typical ad-network payload ceiling (<=5 MB, <=128 MB static VRAM heuristic, <=1024px textures).",
+    isHeuristic: true,
+    scopeNote: "Playable ads normally ship all assets upfront in one bundle.",
     thresholds: {
       transferWarnBytes: 2 * MB,
       transferFailBytes: 5 * MB,
@@ -245,7 +258,7 @@ function isValidNetworkProfile(value) {
 }
 
 // src/budgets/evaluate.ts
-function checkLimit(metric, label, actual, unit, warnLimit, failLimit, detail) {
+function checkLimit(metric, label, actual, unit, warnLimit, failLimit, scope, detail) {
   let status = "pass";
   if (failLimit !== void 0 && actual > failLimit) {
     status = "fail";
@@ -260,25 +273,31 @@ function checkLimit(metric, label, actual, unit, warnLimit, failLimit, detail) {
     failLimit,
     unit,
     status,
+    scope,
     detail
   };
 }
-function evaluateBudgets(totals, presetName, config, diff) {
-  const baseThresholds = BUDGET_PRESETS[presetName].thresholds;
+function evaluateBudgets(totals, presetName, config, diff, entryScene) {
+  const preset = BUDGET_PRESETS[presetName];
   const t = {
-    ...baseThresholds,
+    ...preset.thresholds,
     ...config?.budgets ?? {}
   };
+  const scope = entryScene ? `scene:${entryScene.name}` : "full-directory";
+  const transferActual = entryScene ? entryScene.brotliBytes : totals.brotliBytes;
+  const vramActual = entryScene ? entryScene.estVramBytes : totals.estVramBytes;
   const budgets = [];
   if (t.transferWarnBytes !== void 0 || t.transferFailBytes !== void 0) {
     budgets.push(
       checkLimit(
         "brotliTransfer",
         "Brotli Transfer",
-        totals.brotliBytes,
+        transferActual,
         "bytes",
         t.transferWarnBytes,
-        t.transferFailBytes
+        t.transferFailBytes,
+        scope,
+        !entryScene && totals.files > 10 ? "Measured across full directory (configure scenes/entryScene for lazy-loaded games)" : void 0
       )
     );
   }
@@ -287,17 +306,26 @@ function evaluateBudgets(totals, presetName, config, diff) {
       checkLimit(
         "estVram",
         "Est. Static Asset VRAM",
-        totals.estVramBytes,
+        vramActual,
         "bytes",
         t.vramWarnBytes,
         t.vramFailBytes,
-        totals.estVramBytes > (t.vramFailBytes ?? Infinity) ? "Static texture/geometry VRAM exceeds mobile safety budget (excludes runtime RenderTargets/FBOs)" : void 0
+        scope,
+        vramActual > (t.vramFailBytes ?? Infinity) ? `Static texture/geometry VRAM exceeds ${preset.isHeuristic ? "heuristic " : ""}budget (excludes runtime RenderTargets/FBOs)` : void 0
       )
     );
   }
   if (t.diskFailBytes !== void 0) {
     budgets.push(
-      checkLimit("diskSize", "Total Disk Size", totals.diskBytes, "bytes", void 0, t.diskFailBytes)
+      checkLimit(
+        "diskSize",
+        "Total Disk Size",
+        totals.diskBytes,
+        "bytes",
+        void 0,
+        t.diskFailBytes,
+        "full-directory"
+      )
     );
   }
   if (t.maxSingleFileBytes !== void 0) {
@@ -308,13 +336,22 @@ function evaluateBudgets(totals, presetName, config, diff) {
         totals.maxSingleFileBytes,
         "bytes",
         void 0,
-        t.maxSingleFileBytes
+        t.maxSingleFileBytes,
+        "full-directory"
       )
     );
   }
   if (t.maxFiles !== void 0) {
     budgets.push(
-      checkLimit("fileCount", "Total File Count", totals.files, "count", void 0, t.maxFiles)
+      checkLimit(
+        "fileCount",
+        "Total File Count",
+        totals.files,
+        "count",
+        void 0,
+        t.maxFiles,
+        "full-directory"
+      )
     );
   }
   if (t.maxTextureDimension !== void 0 && totals.maxTextureDimension > 0) {
@@ -326,6 +363,7 @@ function evaluateBudgets(totals, presetName, config, diff) {
         "px",
         t.maxTextureDimension,
         void 0,
+        "full-directory",
         totals.maxTextureDimension > t.maxTextureDimension ? `Textures above ${t.maxTextureDimension}px risk slow upload & OOM on mobile` : void 0
       )
     );
@@ -338,9 +376,22 @@ function evaluateBudgets(totals, presetName, config, diff) {
         totals.estTransferBaselineMs,
         "ms",
         void 0,
-        t.maxTransferBaselineMs
+        t.maxTransferBaselineMs,
+        scope
       )
     );
+  }
+  const hasRegressionGate = config?.maxTransferRegressionBytes !== void 0 || config?.maxVramRegressionBytes !== void 0;
+  if (hasRegressionGate && !diff) {
+    budgets.push({
+      metric: "compareBaselineMissing",
+      label: "PR Regression Baseline",
+      actual: 0,
+      unit: "count",
+      status: "fail",
+      scope: "pr-diff",
+      detail: "Regression budget configured (maxTransferRegressionBytes / maxVramRegressionBytes), but no --compare baseline report was supplied."
+    });
   }
   if (diff && config?.maxTransferRegressionBytes !== void 0) {
     budgets.push(
@@ -351,6 +402,7 @@ function evaluateBudgets(totals, presetName, config, diff) {
         "bytes",
         void 0,
         config.maxTransferRegressionBytes,
+        "pr-diff",
         diff.brotliDeltaBytes > config.maxTransferRegressionBytes ? `Transfer grew by +${formatBytes(diff.brotliDeltaBytes)} vs base` : void 0
       )
     );
@@ -364,7 +416,8 @@ function evaluateBudgets(totals, presetName, config, diff) {
         "bytes",
         void 0,
         config.maxVramRegressionBytes,
-        diff.vramDeltaBytes > config.maxVramRegressionBytes ? `Est. GPU VRAM grew by +${formatBytes(diff.vramDeltaBytes)} vs base` : void 0
+        "pr-diff",
+        diff.vramDeltaBytes > config.maxVramRegressionBytes ? `Est. Static Asset VRAM grew by +${formatBytes(diff.vramDeltaBytes)} vs base` : void 0
       )
     );
   }
@@ -372,7 +425,7 @@ function evaluateBudgets(totals, presetName, config, diff) {
   const hasWarn = budgets.some((b) => b.status === "warn");
   const status = hasFail ? "fail" : hasWarn ? "warn" : "pass";
   const exitCode = hasFail ? 1 : 0;
-  return { budgets, status, exitCode };
+  return { budgets, status, exitCode, budgetScope: scope };
 }
 function computeReportDiff(currentTotals, currentAssets, baseReport) {
   const baseByPath = new Map(baseReport.assets.map((a) => [a.path, a]));
@@ -2104,6 +2157,7 @@ function analyzeTextureBuffer(input) {
           faces,
           layers
         );
+        const fallbackRgba2 = calcUncompressedVramBytes(width, height, 4, mipLevels > 1, faces, layers).bytes;
         return {
           name,
           sourcePath,
@@ -2119,8 +2173,9 @@ function analyzeTextureBuffer(input) {
           hasAlpha,
           diskBytes: buf.byteLength,
           estVramBytes: estVramBytes2,
+          estFallbackVramBytes: fallbackRgba2,
           vramBpp: 8,
-          vramFormula: `KTX2 UASTC -> ASTC4x4/BC7 (8 bpp, ${mipLevels} mips)`,
+          vramFormula: `KTX2 UASTC -> ASTC4x4/BC7 (8 bpp, ${mipLevels} mips; RGBA8 fallback ${Math.round(fallbackRgba2 / 1048576)}MB)`,
           sha256
         };
       }
@@ -2136,6 +2191,7 @@ function analyzeTextureBuffer(input) {
         faces,
         layers
       );
+      const fallbackRgba = calcUncompressedVramBytes(width, height, 4, mipLevels > 1, faces, layers).bytes;
       return {
         name,
         sourcePath,
@@ -2151,8 +2207,9 @@ function analyzeTextureBuffer(input) {
         hasAlpha,
         diskBytes: buf.byteLength,
         estVramBytes,
+        estFallbackVramBytes: fallbackRgba,
         vramBpp: bpp,
-        vramFormula: hasAlpha ? `KTX2 ETC1S+alpha -> ETC2_RGBA/ASTC4x4 (8 bpp, ${mipLevels} mips)` : `KTX2 ETC1S -> ETC2_RGB/BC1 (4 bpp, ${mipLevels} mips)`,
+        vramFormula: hasAlpha ? `KTX2 ETC1S+alpha -> ETC2_RGBA/BC7/ASTC4x4 (8 bpp, ${mipLevels} mips)` : `KTX2 ETC1S -> ETC2/BC1 (4 bpp mobile; up to 8 bpp BC7 desktop, ${mipLevels} mips)`,
         sha256
       };
     } catch {
@@ -2209,7 +2266,8 @@ function analyzeTextureBuffer(input) {
     const dim = imageSize(buf);
     if (!dim.width || !dim.height) return null;
     if (dim.type === "svg") return null;
-    const { bytes, mipLevels } = calcUncompressedVramBytes(dim.width, dim.height, 4, true);
+    const useMips = input.withMipmaps !== false;
+    const { bytes, mipLevels } = calcUncompressedVramBytes(dim.width, dim.height, 4, useMips);
     const fmt = (dim.type ?? ext) || "image";
     const hasAlpha = fmt === "png" ? detectPngAlpha(buf) : fmt === "jpg" || fmt === "jpeg" ? false : void 0;
     return {
@@ -2228,7 +2286,7 @@ function analyzeTextureBuffer(input) {
       diskBytes: buf.byteLength,
       estVramBytes: bytes,
       vramBpp: 32,
-      vramFormula: `RGBA8 + ${mipLevels} mips (32 bpp \xD7 ~1.333)`,
+      vramFormula: useMips ? `RGBA8 + ${mipLevels} mips (32 bpp \xD7 ~1.333)` : "RGBA8 base only (32 bpp, no mipmaps)",
       sha256
     };
   } catch {
@@ -2246,15 +2304,175 @@ var SEVERITY_RANK = {
 function needsUastc(tex) {
   return tex.slot === "normal" || tex.slot === "metallicRoughness" || tex.slot === "occlusion" || tex.hasAlpha === true;
 }
-function shellQuote(p) {
-  return /^[a-zA-Z0-9._/\-]+$/.test(p) ? p : `"${p.replace(/"/g, '\\"')}"`;
+function slotToGltfTransformPattern(slot) {
+  switch (slot) {
+    case "baseColor":
+      return "baseColorTexture";
+    case "normal":
+      return "normalTexture";
+    case "metallicRoughness":
+      return "metallicRoughnessTexture";
+    case "occlusion":
+      return "occlusionTexture";
+    case "emissive":
+      return "emissiveTexture";
+    default:
+      return null;
+  }
 }
-function generatePrescriptions(assets, textures, htmlFindings, network, maxTextureDimension = 2048, remoteAssets = []) {
+function shellQuote(p) {
+  if (/^[a-zA-Z0-9._/\-:]+$/.test(p)) return p;
+  return `'${p.replace(/'/g, "'\\''")}'`;
+}
+function resolveSourceTarget(relPath, sourceRoot) {
+  if (!sourceRoot) return relPath;
+  const cleanRoot = sourceRoot.replace(/\/+$/, "");
+  return `${cleanRoot}/${relPath.replace(/^\/+/, "")}`;
+}
+function formatSlotsGlob(slots) {
+  const unique = Array.from(new Set(slots)).sort();
+  if (unique.length === 1) return unique[0];
+  return `{${unique.join(",")}}`;
+}
+function generatePrescriptions(assets, textures, htmlFindings, network, maxTextureDimension = 2048, remoteAssets = [], sourceRoot) {
   const prescriptions = [];
   let seq = 1;
   const nextId = () => `RX-${String(seq++).padStart(2, "0")}`;
+  for (const asset of assets) {
+    if (!asset.glb) continue;
+    const glb = asset.glb;
+    const srcPath = resolveSourceTarget(asset.path, sourceRoot);
+    const outPath = srcPath.replace(/\.(glb|gltf)$/i, ".opt.glb");
+    const srcQ = shellQuote(srcPath);
+    const outQ = shellQuote(outPath);
+    let needsResize = false;
+    const uastcSlots = /* @__PURE__ */ new Set();
+    const etc1sSlots = /* @__PURE__ */ new Set();
+    let hasUnknownUastc = false;
+    let hasUnknownEtc1s = false;
+    let totalSaveVram = 0;
+    let totalSaveTransfer = 0;
+    let worstTexVram = 0;
+    const texHighlights = [];
+    for (const tex of glb.embeddedTextures) {
+      if (tex.compression !== "uncompressed") continue;
+      const maxDim = Math.max(tex.width, tex.height);
+      const isOversized = maxDim > maxTextureDimension;
+      const isHeavy = tex.estVramBytes >= 4 * MB;
+      if (!isOversized && !isHeavy) continue;
+      if (isOversized) needsResize = true;
+      if (tex.estVramBytes > worstTexVram) worstTexVram = tex.estVramBytes;
+      const uastc = needsUastc(tex);
+      const scale = isOversized ? maxTextureDimension / maxDim : 1;
+      const newW = Math.max(4, Math.round(tex.width * scale));
+      const newH = Math.max(4, Math.round(tex.height * scale));
+      const targetVram = calcBlockCompressedVramBytes(
+        newW,
+        newH,
+        4,
+        4,
+        uastc ? 16 : 8,
+        fullMipLevelCount(newW, newH)
+      );
+      totalSaveVram += Math.max(0, tex.estVramBytes - targetVram);
+      const transferFactor = isOversized ? 0.55 : tex.format === "png" ? uastc ? 0.35 : 0.65 : uastc ? 0 : 0.2;
+      totalSaveTransfer += Math.round(tex.diskBytes * transferFactor);
+      const gltfSlot = slotToGltfTransformPattern(tex.slot);
+      if (uastc) {
+        if (gltfSlot) uastcSlots.add(gltfSlot);
+        else hasUnknownUastc = true;
+      } else {
+        if (gltfSlot) etc1sSlots.add(gltfSlot);
+        else hasUnknownEtc1s = true;
+      }
+      if (texHighlights.length < 3) {
+        texHighlights.push(
+          `${tex.name} (${tex.width}x${tex.height} ${tex.format.toUpperCase()} -> ${formatBytes(tex.estVramBytes)} VRAM)`
+        );
+      }
+    }
+    const needsMeshopt = !glb.hasDraco && !glb.hasMeshopt && glb.geometryDiskBytes >= 500 * KB;
+    const needsAnimOpt = !glb.hasMeshopt && glb.animationDiskBytes >= 500 * KB;
+    if (needsMeshopt) {
+      totalSaveTransfer += Math.round(glb.geometryDiskBytes * 0.65);
+    }
+    if (needsAnimOpt) {
+      const scaleBr = asset.diskBytes > 0 ? asset.brotliBytes / asset.diskBytes : 1;
+      totalSaveTransfer += Math.round(glb.animationDiskBytes * scaleBr * 0.5);
+    }
+    const hasTextureWork = needsResize || uastcSlots.size > 0 || etc1sSlots.size > 0 || hasUnknownUastc || hasUnknownEtc1s;
+    if (!hasTextureWork && !needsMeshopt && !needsAnimOpt) continue;
+    const steps = [];
+    const prerequisites = [];
+    const slotsUsed = [];
+    const ioArgs = () => steps.length === 0 ? `${srcQ} ${outQ}` : `${outQ} ${outQ}`;
+    if (needsResize) {
+      steps.push(
+        `npx @gltf-transform/cli resize ${ioArgs()} --width ${maxTextureDimension} --height ${maxTextureDimension}`
+      );
+    }
+    const hasBothKtxModes = (uastcSlots.size > 0 || hasUnknownUastc) && (etc1sSlots.size > 0 || hasUnknownEtc1s);
+    if (uastcSlots.size > 0 || hasUnknownUastc) {
+      prerequisites.push("KTX-Software (toktx)", "Three.js/Babylon KTX2Loader");
+      if (hasBothKtxModes && uastcSlots.size > 0 && !hasUnknownUastc) {
+        const glob = formatSlotsGlob(Array.from(uastcSlots));
+        slotsUsed.push(`uastc:${glob}`);
+        steps.push(`npx @gltf-transform/cli uastc ${ioArgs()} --slots ${shellQuote(glob)}`);
+      } else {
+        slotsUsed.push("uastc:*");
+        steps.push(`npx @gltf-transform/cli uastc ${ioArgs()}`);
+      }
+    }
+    if (etc1sSlots.size > 0 || hasUnknownEtc1s) {
+      if (!prerequisites.includes("KTX-Software (toktx)")) {
+        prerequisites.push("KTX-Software (toktx)", "Three.js/Babylon KTX2Loader");
+      }
+      if (hasBothKtxModes && uastcSlots.size > 0 && !hasUnknownUastc && etc1sSlots.size > 0) {
+        const glob = formatSlotsGlob(Array.from(etc1sSlots));
+        slotsUsed.push(`etc1s:${glob}`);
+        steps.push(`npx @gltf-transform/cli etc1s ${ioArgs()} --slots ${shellQuote(glob)}`);
+      } else if (!hasBothKtxModes) {
+        slotsUsed.push("etc1s:*");
+        steps.push(`npx @gltf-transform/cli etc1s ${ioArgs()}`);
+      }
+    }
+    if (needsAnimOpt) {
+      steps.push(`npx @gltf-transform/cli resample ${ioArgs()}`);
+    }
+    if (needsMeshopt || needsAnimOpt) {
+      prerequisites.push("MeshoptDecoder (EXT_meshopt_compression)");
+      steps.push(`npx @gltf-transform/cli meshopt ${ioArgs()}`);
+    }
+    const severity = worstTexVram >= 40 * MB || totalSaveVram >= 80 * MB ? "critical" : worstTexVram >= 16 * MB || totalSaveVram >= 20 * MB || glb.geometryDiskBytes >= 3 * MB ? "high" : "medium";
+    const parts = [];
+    if (texHighlights.length > 0) parts.push(`textures: ${texHighlights.join(", ")}`);
+    if (needsMeshopt) parts.push(`uncompressed mesh ${formatBytes(glb.geometryDiskBytes)}`);
+    if (needsAnimOpt) {
+      parts.push(`${glb.animationCount} animation clip(s) ${formatBytes(glb.animationDiskBytes)}`);
+    }
+    const sourceHint = sourceRoot ? `Edit source under ${sourceRoot}/ (not dist/).` : "Run on your source asset (e.g. public/), not dist/ build output.";
+    const prereqNote = prerequisites.length ? ` Requires: ${prerequisites.join(" + ")}.` : "";
+    const title = hasTextureWork ? `Optimize GLB (${formatBytes(asset.diskBytes)} disk -> ${formatBytes(glb.totalVramBytes)} static VRAM)` : needsAnimOpt ? `Heavy GLB animation tracks (${formatBytes(glb.animationDiskBytes)} raw across ${glb.animationCount} clip(s))` : `Uncompressed GLB mesh buffers (${formatBytes(glb.geometryDiskBytes)}, ${glb.triangleCount.toLocaleString()} tris)`;
+    prescriptions.push({
+      id: nextId(),
+      rule: hasTextureWork ? "GLB_OPTIMIZE_PIPELINE" : needsAnimOpt ? "GLB_HEAVY_ANIMATIONS" : "GLB_NO_GEOMETRY_COMPRESSION",
+      severity,
+      target: asset.path,
+      sourceTarget: sourceRoot ? srcPath : void 0,
+      slots: slotsUsed.length ? slotsUsed : void 0,
+      prerequisites: prerequisites.length ? prerequisites : void 0,
+      title,
+      detail: `${parts.join(" \xB7 ")}. ${sourceHint}${prereqNote}`,
+      estSaveTransferBytes: totalSaveTransfer,
+      estSaveVramBytes: totalSaveVram,
+      estSaveTransferMs: calcTransferDeltaMs(totalSaveTransfer, network),
+      command: steps.join(" && ")
+    });
+  }
   for (const tex of textures) {
+    if (tex.embeddedIn) continue;
     const maxDim = Math.max(tex.width, tex.height);
+    const srcPath = resolveSourceTarget(tex.sourcePath, sourceRoot);
     if (tex.compression === "hdr-float") {
       if (maxDim > 2048 || tex.estVramBytes >= 16 * MB) {
         const targetW = Math.min(tex.width, 1024);
@@ -2267,12 +2485,14 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
           rule: "HDR_OVERSIZED",
           severity: tex.estVramBytes >= 32 * MB ? "critical" : "high",
           target: tex.sourcePath,
+          sourceTarget: sourceRoot ? srcPath : void 0,
+          prerequisites: ["ffmpeg"],
           title: `Oversized ${tex.format.toUpperCase()} environment map (${tex.width}x${tex.height})`,
           detail: `Disk ${formatBytes(tex.diskBytes)} expands to ${formatBytes(tex.estVramBytes)} RGBA16F VRAM (+PMREM). Downsample IBL env map to ${targetW}x${targetH}.`,
           estSaveTransferBytes: saveTransfer2,
           estSaveVramBytes: saveVram2,
           estSaveTransferMs: calcTransferDeltaMs(saveTransfer2, network),
-          command: `ffmpeg -i ${shellQuote(tex.sourcePath)} -vf scale=${targetW}:${targetH} env_1k.${tex.format}`
+          command: `ffmpeg -i ${shellQuote(srcPath)} -vf scale=${targetW}:${targetH} ${shellQuote(`env_1k.${tex.format}`)}`
         });
       }
       continue;
@@ -2290,6 +2510,7 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
           rule: "TEXTURE_OVERSIZED",
           severity: saveVram2 >= 16 * MB ? "high" : "medium",
           target: tex.sourcePath,
+          sourceTarget: sourceRoot ? srcPath : void 0,
           title: `Oversized KTX2 texture (${tex.width}x${tex.height} > ${maxTextureDimension}px)`,
           detail: `Downscaling to ${newW2}x${newH2} cuts GPU VRAM by ${formatBytes(saveVram2)} on mobile devices.`,
           estSaveTransferBytes: saveTransfer2,
@@ -2312,7 +2533,9 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
       const newH2 = Math.max(4, Math.round(tex.height * scale2));
       const targetMem = Math.round(tex.estVramBytes * scale2 * scale2);
       const saveMem = Math.max(0, tex.estVramBytes - targetMem);
-      const saveTransfer2 = Math.round(tex.diskBytes * (isOversized ? 0.6 : tex.format === "png" ? 0.55 : 0.25));
+      const saveTransfer2 = Math.round(
+        tex.diskBytes * (isOversized ? 0.6 : tex.format === "png" ? 0.55 : 0.25)
+      );
       const outWebp = `${tex.name.replace(/\.[^.]+$/, "")}.webp`;
       const scaleFilter = isOversized ? `-vf scale=${newW2}:${newH2} ` : "";
       prescriptions.push({
@@ -2320,12 +2543,14 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
         rule: isOversized ? "DOM_IMAGE_OVERSIZED" : "DOM_IMAGE_UNOPTIMIZED",
         severity: tex.estVramBytes >= 40 * MB ? "high" : "medium",
         target: tex.sourcePath,
+        sourceTarget: sourceRoot ? srcPath : void 0,
+        prerequisites: ["ffmpeg"],
         title: isOversized ? `Oversized DOM image (${tex.width}x${tex.height} ${tex.format.toUpperCase()})` : `Heavy DOM ${tex.format.toUpperCase()} image (${tex.width}x${tex.height})`,
-        detail: `Referenced by HTML/CSS (not KTX2-compatible). Disk ${formatBytes(tex.diskBytes)} decodes to ~${formatBytes(tex.estVramBytes)} raster memory. ${isOversized ? `Resize to ${newW2}x${newH2} and convert to WebP/AVIF.` : "Convert to WebP/AVIF to shrink transfer."}`,
+        detail: `Referenced by HTML/CSS (excluded from WebGL VRAM; not KTX2-compatible). Disk ${formatBytes(tex.diskBytes)} decodes to ~${formatBytes(tex.estVramBytes)} bitmap RAM. ${isOversized ? `Resize to ${newW2}x${newH2} and convert to WebP/AVIF.` : "Convert to WebP/AVIF to shrink transfer."}`,
         estSaveTransferBytes: saveTransfer2,
         estSaveVramBytes: saveMem,
         estSaveTransferMs: calcTransferDeltaMs(saveTransfer2, network),
-        command: `ffmpeg -i ${shellQuote(tex.sourcePath)} ${scaleFilter}-quality 82 ${shellQuote(outWebp)}`
+        command: `ffmpeg -i ${shellQuote(srcPath)} ${scaleFilter}-quality 82 ${shellQuote(outWebp)}`
       });
       continue;
     }
@@ -2347,25 +2572,20 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
     const transferFactor = isOversized ? 0.55 : tex.format === "png" ? uastc ? 0.35 : 0.65 : uastc ? 0 : 0.2;
     const saveTransfer = Math.round(tex.diskBytes * transferFactor);
     const ktxMode = uastc ? "uastc" : "etc1s";
-    let command;
-    if (tex.embeddedIn) {
-      const glbQ = shellQuote(tex.embeddedIn);
-      command = isOversized ? `npx @gltf-transform/cli resize ${glbQ} out.glb --width ${targetDim} --height ${targetDim} && npx @gltf-transform/cli ${ktxMode} out.glb out.glb` : `npx @gltf-transform/cli ${ktxMode} ${glbQ} out.glb`;
-    } else {
-      const inQ = shellQuote(tex.sourcePath);
-      const outName = `${tex.name.replace(/\.[^.]+$/, "")}.ktx2`;
-      const resizeFlag = isOversized ? ` --resize ${newW}x${newH}` : "";
-      command = uastc ? `toktx --t2 --encode uastc --zcmp 18 --genmipmap${resizeFlag} ${shellQuote(outName)} ${inQ}` : `toktx --t2 --encode etc1s --clevel 2 --qlevel 128 --genmipmap${resizeFlag} ${shellQuote(outName)} ${inQ}`;
-    }
+    const outName = `${tex.name.replace(/\.[^.]+$/, "")}.ktx2`;
+    const resizeFlag = isOversized ? ` --resize ${newW}x${newH}` : "";
+    const command = uastc ? `toktx --t2 --encode uastc --zcmp 18 --genmipmap${resizeFlag} ${shellQuote(outName)} ${shellQuote(srcPath)}` : `toktx --t2 --encode etc1s --clevel 2 --qlevel 128 --genmipmap${resizeFlag} ${shellQuote(outName)} ${shellQuote(srcPath)}`;
     const isTrueVramBomb = tex.estVramBytes >= 16 * MB;
     const severity = tex.estVramBytes >= 40 * MB ? "critical" : isTrueVramBomb ? "high" : "medium";
     const slotNote = tex.slot !== "standalone" && tex.slot !== "unknown" ? ` [${tex.slot}]` : "";
-    const domCaveat = !tex.embeddedIn && tex.slot === "standalone" ? " (If rendered via DOM <img> instead of WebGL, resize & use WebP/AVIF rather than KTX2.)" : "";
+    const domCaveat = tex.slot === "standalone" ? " (If rendered via DOM <img> instead of WebGL, resize & use WebP/AVIF rather than KTX2.)" : "";
     prescriptions.push({
       id: nextId(),
       rule: isOversized ? "VRAM_BOMB_RESIZE_AND_KTX2" : "TEXTURE_UNCOMPRESSED_GPU",
       severity,
       target: tex.sourcePath,
+      sourceTarget: sourceRoot ? srcPath : void 0,
+      prerequisites: ["KTX-Software (toktx)", "Three.js/Babylon KTX2Loader"],
       title: isOversized ? isTrueVramBomb ? `VRAM bomb: ${tex.width}x${tex.height} uncompressed ${tex.format.toUpperCase()}${slotNote}` : `Oversized texture dimension (${tex.width}x${tex.height} > ${maxTextureDimension}px) ${tex.format.toUpperCase()}${slotNote}` : `Uncompressed ${tex.width}x${tex.height} ${tex.format.toUpperCase()} texture${slotNote}`,
       detail: `Disk ${formatBytes(tex.diskBytes)} expands to ${formatBytes(tex.estVramBytes)} VRAM (${tex.vramFormula}). ${isOversized ? `Resize to ${newW}x${newH} + convert to ` : "Convert to "}KTX2 (${ktxMode.toUpperCase()}) -> est. ${formatBytes(targetVram)} VRAM.${domCaveat}`,
       estSaveTransferBytes: saveTransfer,
@@ -2375,58 +2595,25 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
     });
   }
   for (const asset of assets) {
-    if (!asset.glb) continue;
-    const { hasDraco, hasMeshopt, geometryDiskBytes, animationDiskBytes, animationCount, triangleCount } = asset.glb;
-    if (!hasDraco && !hasMeshopt && geometryDiskBytes >= 500 * KB) {
-      const saveTransfer = Math.round(geometryDiskBytes * 0.65);
-      prescriptions.push({
-        id: nextId(),
-        rule: "GLB_NO_GEOMETRY_COMPRESSION",
-        severity: geometryDiskBytes >= 3 * MB ? "high" : "medium",
-        target: asset.path,
-        title: `Uncompressed GLB mesh buffers (${formatBytes(geometryDiskBytes)}, ${triangleCount.toLocaleString()} tris)`,
-        detail: `No Draco or Meshopt geometry compression detected. Meshopt or Draco typically shrinks mesh payloads by 60-75%.`,
-        estSaveTransferBytes: saveTransfer,
-        estSaveVramBytes: 0,
-        estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-        command: `npx @gltf-transform/cli meshopt ${shellQuote(asset.path)} out.glb`
-      });
-    }
-    if (!hasMeshopt && animationDiskBytes >= 500 * KB) {
-      const scaleBr = asset.diskBytes > 0 ? asset.brotliBytes / asset.diskBytes : 1;
-      const animTransfer = Math.round(animationDiskBytes * scaleBr);
-      const saveTransfer = Math.round(animTransfer * 0.5);
-      prescriptions.push({
-        id: nextId(),
-        rule: "GLB_HEAVY_ANIMATIONS",
-        severity: animationDiskBytes >= 2 * MB ? "high" : "medium",
-        target: asset.path,
-        title: `Heavy GLB animation tracks (${formatBytes(animationDiskBytes)} raw across ${animationCount} clip(s))`,
-        detail: `Keyframe buffers dominate this GLB without EXT_meshopt_compression. Resampling/deduplicating keyframes + Meshopt typically cuts animation payload by 40-60%.`,
-        estSaveTransferBytes: saveTransfer,
-        estSaveVramBytes: 0,
-        estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-        command: `npx @gltf-transform/cli resample ${shellQuote(asset.path)} out.glb && npx @gltf-transform/cli meshopt out.glb out.glb`
-      });
-    }
-  }
-  for (const asset of assets) {
     if (!asset.audio?.isUncompressedPcm || asset.diskBytes < 100 * KB) continue;
     const estOggBytes = asset.audio.durationSec ? Math.round(asset.audio.durationSec * 16e3) : Math.round(asset.diskBytes * 0.12);
     const saveTransfer = Math.max(0, asset.brotliBytes - estOggBytes);
     if (saveTransfer < 64 * KB) continue;
-    const outAudio = `${asset.path.replace(/\.wav$/i, "")}.ogg`;
+    const srcPath = resolveSourceTarget(asset.path, sourceRoot);
+    const outAudio = `${srcPath.replace(/\.wav$/i, "")}.ogg`;
     prescriptions.push({
       id: nextId(),
       rule: "AUDIO_UNCOMPRESSED_WAV",
       severity: asset.diskBytes >= 2 * MB ? "high" : "medium",
       target: asset.path,
+      sourceTarget: sourceRoot ? srcPath : void 0,
+      prerequisites: ["ffmpeg"],
       title: `Uncompressed PCM WAV audio (${formatBytes(asset.diskBytes)})`,
       detail: `Transcoding to 128 kbps OGG/Opus or MP3 saves ~${formatBytes(saveTransfer)} transfer.`,
       estSaveTransferBytes: saveTransfer,
       estSaveVramBytes: 0,
       estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-      command: `ffmpeg -i ${shellQuote(asset.path)} -c:a libvorbis -b:a 128k ${shellQuote(outAudio)}`
+      command: `ffmpeg -i ${shellQuote(srcPath)} -c:a libvorbis -b:a 128k ${shellQuote(outAudio)}`
     });
   }
   const hashGroups = /* @__PURE__ */ new Map();
@@ -2744,6 +2931,8 @@ function inspectGltfJson(json, binChunk, relPath) {
   let primitiveCount = 0;
   let vertexCount = 0;
   let triangleCount = 0;
+  let morphTargetCount = 0;
+  let instancingCount = 0;
   const geomAccessorIndices = /* @__PURE__ */ new Set();
   const geomBufferViewIndices = /* @__PURE__ */ new Set();
   for (const mesh of meshes) {
@@ -2767,10 +2956,24 @@ function inspectGltfJson(json, binChunk, relPath) {
       for (const accIdx of Object.values(attrs)) {
         geomAccessorIndices.add(accIdx);
       }
+      for (const target of prim.targets ?? []) {
+        morphTargetCount++;
+        for (const accIdx of Object.values(target)) {
+          geomAccessorIndices.add(accIdx);
+        }
+      }
       const dracoBv = prim.extensions?.KHR_draco_mesh_compression?.bufferView;
       if (dracoBv !== void 0) {
         geomBufferViewIndices.add(dracoBv);
       }
+    }
+  }
+  for (const node of json.nodes ?? []) {
+    const instAttrs = node.extensions?.EXT_mesh_gpu_instancing?.attributes;
+    if (!instAttrs) continue;
+    instancingCount++;
+    for (const accIdx of Object.values(instAttrs)) {
+      geomAccessorIndices.add(accIdx);
     }
   }
   let geometryVramBytes = 0;
@@ -2866,6 +3069,8 @@ function inspectGltfJson(json, binChunk, relPath) {
     primitiveCount,
     vertexCount,
     triangleCount,
+    morphTargetCount,
+    instancingCount,
     animationCount: animations.length,
     geometryDiskBytes,
     animationDiskBytes,
@@ -2880,15 +3085,17 @@ function parseGlbBuffer(buf, relPath) {
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const magic = view.getUint32(0, true);
   const version = view.getUint32(4, true);
+  const declaredLength = view.getUint32(8, true);
   if (magic !== GLB_MAGIC || version !== 2) return null;
+  if (declaredLength < 20 || declaredLength > buf.byteLength) return null;
   let offset = 12;
   let jsonChunk = null;
   let binChunk = null;
-  while (offset + 8 <= buf.byteLength) {
+  while (offset + 8 <= declaredLength) {
     const chunkLength = view.getUint32(offset, true);
     const chunkType = view.getUint32(offset + 4, true);
     offset += 8;
-    if (offset + chunkLength > buf.byteLength) break;
+    if (offset + chunkLength > declaredLength) return null;
     if (chunkType === CHUNK_TYPE_JSON && !jsonChunk) {
       try {
         const text = Buffer.from(buf.subarray(offset, offset + chunkLength)).toString("utf8");
@@ -2996,15 +3203,21 @@ function detectEngines(assets, jsSampleText) {
   if (/PIXI\.|pixi\.js/i.test(jsSampleText) || paths.some((p) => /pixi/i.test(p))) {
     detected.add("pixi");
   }
+  if (/Phaser\.|phaser/i.test(jsSampleText) || paths.some((p) => /phaser/i.test(p))) {
+    detected.add("phaser");
+  }
   if (/PlayCanvas|pc\.Application/i.test(jsSampleText)) {
     detected.add("playcanvas");
   }
   if (detected.size === 0) {
     detected.add("generic-webgl");
   }
+  const has3dEngine = detected.has("three") || detected.has("babylon") || detected.has("playcanvas") || detected.has("unity-webgl") || detected.has("godot-web") || assets.some((a) => a.category === "glb");
+  const is2dOnly = !has3dEngine && (detected.has("pixi") || detected.has("phaser"));
   return {
     detected: Array.from(detected),
-    opaqueContainers
+    opaqueContainers,
+    is2dOnly
   };
 }
 
@@ -3012,6 +3225,8 @@ function detectEngines(assets, jsSampleText) {
 var gzipAsync = promisify(gzip);
 var brotliAsync = promisify(brotliCompress);
 var DEFAULT_IGNORED_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", ".svn", ".hg"]);
+var MAX_CONCURRENCY = 8;
+var MAX_INFLIGHT_BYTES = 64 * 1024 * 1024;
 var ALREADY_COMPRESSED_EXTS = /* @__PURE__ */ new Set([
   ".png",
   ".jpg",
@@ -3121,18 +3336,44 @@ function classifyExtension(ext) {
   if (ext === ".data" || ext === ".pck" || ext === ".unityweb") return "engine-data";
   return "other";
 }
-async function mapWithConcurrency(items, limit, fn) {
+async function mapWithByteBudget(items, getBytes, maxWorkers, maxInFlightBytes, fn) {
   const results = new Array(items.length);
-  let cursor = 0;
-  async function worker() {
-    while (cursor < items.length) {
-      const idx = cursor++;
-      results[idx] = await fn(items[idx]);
-    }
-  }
-  const workerCount = Math.min(limit, Math.max(1, items.length));
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return results;
+  let nextIdx = 0;
+  let activeCount = 0;
+  let inFlightBytes = 0;
+  return new Promise((resolveAll, rejectAll) => {
+    let settled = false;
+    const launch = () => {
+      if (settled) return;
+      if (nextIdx >= items.length && activeCount === 0) {
+        settled = true;
+        resolveAll(results);
+        return;
+      }
+      while (nextIdx < items.length && activeCount < maxWorkers) {
+        const item = items[nextIdx];
+        const cost = Math.max(1, getBytes(item));
+        if (activeCount > 0 && inFlightBytes + cost > maxInFlightBytes) {
+          break;
+        }
+        const idx = nextIdx++;
+        activeCount++;
+        inFlightBytes += cost;
+        fn(item).then((res) => {
+          results[idx] = res;
+          activeCount--;
+          inFlightBytes -= cost;
+          launch();
+        }).catch((err) => {
+          if (!settled) {
+            settled = true;
+            rejectAll(err);
+          }
+        });
+      }
+    };
+    launch();
+  });
 }
 async function scanBuildDirectory(targetDir, config) {
   const absRoot = resolve(targetDir);
@@ -3172,7 +3413,8 @@ async function scanBuildDirectory(targetDir, config) {
       group = {
         logicalRelPath,
         primaryAbsPath: absPath,
-        primaryEncoding: encoding
+        primaryEncoding: encoding,
+        estimatedBytes: 0
       };
       groups.set(logicalRelPath, group);
     }
@@ -3189,108 +3431,145 @@ async function scanBuildDirectory(targetDir, config) {
       group.gzAbsPath = absPath;
     }
   }
+  const fileList = Array.from(groups.values());
+  await Promise.all(
+    fileList.map(async (g) => {
+      g.estimatedBytes = (await stat(g.primaryAbsPath)).size;
+    })
+  );
   const htmlTexts = [];
   const jsSamples = [];
   const remoteUrlMap = /* @__PURE__ */ new Map();
   const domImageRefs = /* @__PURE__ */ new Set();
-  const fileList = Array.from(groups.values());
-  const assets = await mapWithConcurrency(fileList, 8, async (group) => {
-    const ext = extname(group.logicalRelPath).toLowerCase();
-    const category = classifyExtension(ext);
-    const primaryBuf = await readFile(group.primaryAbsPath);
-    const sha256 = createHash2("sha256").update(primaryBuf).digest("hex");
-    const hasPrecompressedBr = Boolean(group.brAbsPath);
-    const hasPrecompressedGz = Boolean(group.gzAbsPath);
-    let diskBytes = primaryBuf.byteLength;
-    let brotliBytes;
-    let gzipBytes;
-    if (group.primaryEncoding === "br") {
-      brotliBytes = primaryBuf.byteLength;
-      gzipBytes = group.gzAbsPath ? (await stat(group.gzAbsPath)).size : Math.round(primaryBuf.byteLength * 1.15);
-      diskBytes = primaryBuf.byteLength;
-    } else if (group.primaryEncoding === "gz") {
-      gzipBytes = primaryBuf.byteLength;
-      brotliBytes = group.brAbsPath ? (await stat(group.brAbsPath)).size : Math.round(primaryBuf.byteLength * 0.88);
-      diskBytes = primaryBuf.byteLength;
-    } else {
-      if (group.brAbsPath) {
-        brotliBytes = (await stat(group.brAbsPath)).size;
-      } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+  const unparsedAssets = [];
+  const assets = await mapWithByteBudget(
+    fileList,
+    (g) => g.estimatedBytes,
+    MAX_CONCURRENCY,
+    MAX_INFLIGHT_BYTES,
+    async (group) => {
+      const ext = extname(group.logicalRelPath).toLowerCase();
+      const category = classifyExtension(ext);
+      const primaryBuf = await readFile(group.primaryAbsPath);
+      const sha256 = createHash2("sha256").update(primaryBuf).digest("hex");
+      const hasPrecompressedBr = Boolean(group.brAbsPath);
+      const hasPrecompressedGz = Boolean(group.gzAbsPath);
+      let diskBytes = primaryBuf.byteLength;
+      let brotliBytes;
+      let gzipBytes;
+      let brotliSource = "measured";
+      if (group.primaryEncoding === "br") {
         brotliBytes = primaryBuf.byteLength;
-      } else {
-        const compressed = await brotliAsync(primaryBuf, {
-          params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 }
-        });
-        brotliBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
-      }
-      if (group.gzAbsPath) {
-        gzipBytes = (await stat(group.gzAbsPath)).size;
-      } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+        brotliSource = "precompressed";
+        gzipBytes = group.gzAbsPath ? (await stat(group.gzAbsPath)).size : Math.round(primaryBuf.byteLength * 1.15);
+        diskBytes = primaryBuf.byteLength;
+      } else if (group.primaryEncoding === "gz") {
         gzipBytes = primaryBuf.byteLength;
+        if (group.brAbsPath) {
+          brotliBytes = (await stat(group.brAbsPath)).size;
+          brotliSource = "precompressed";
+        } else {
+          brotliBytes = Math.round(primaryBuf.byteLength * 0.88);
+          brotliSource = "estimated-from-gzip";
+        }
+        diskBytes = primaryBuf.byteLength;
       } else {
-        const compressed = await gzipAsync(primaryBuf, { level: 6 });
-        gzipBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
+        if (group.brAbsPath) {
+          brotliBytes = (await stat(group.brAbsPath)).size;
+          brotliSource = "precompressed";
+        } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+          brotliBytes = primaryBuf.byteLength;
+          brotliSource = "measured";
+        } else {
+          const compressed = await brotliAsync(primaryBuf, {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 }
+          });
+          brotliBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
+          brotliSource = "measured";
+        }
+        if (group.gzAbsPath) {
+          gzipBytes = (await stat(group.gzAbsPath)).size;
+        } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+          gzipBytes = primaryBuf.byteLength;
+        } else {
+          const compressed = await gzipAsync(primaryBuf, { level: 6 });
+          gzipBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
+        }
       }
-    }
-    const entry = {
-      path: group.logicalRelPath,
-      category,
-      diskBytes,
-      gzipBytes,
-      brotliBytes,
-      hasPrecompressedBr,
-      hasPrecompressedGz,
-      sha256,
-      estVramBytes: 0
-    };
-    if (group.primaryEncoding === "raw") {
-      if (category === "texture") {
-        const excluded = isNonGpuWebIcon(group.logicalRelPath, config?.excludeFromVram);
-        const tex = analyzeTextureBuffer({
-          buf: primaryBuf,
-          name: group.logicalRelPath.split("/").pop() ?? group.logicalRelPath,
-          sourcePath: group.logicalRelPath,
-          ext
-        });
-        if (tex) {
-          tex.sha256 = sha256;
-          entry.texture = tex;
-          if (excluded) {
-            entry.excludedFromVram = true;
-            entry.estVramBytes = 0;
+      const entry = {
+        path: group.logicalRelPath,
+        category,
+        diskBytes,
+        gzipBytes,
+        brotliBytes,
+        brotliSource,
+        hasPrecompressedBr,
+        hasPrecompressedGz,
+        sha256,
+        estVramBytes: 0
+      };
+      if (group.primaryEncoding === "raw") {
+        if (category === "texture") {
+          const excluded = isNonGpuWebIcon(group.logicalRelPath, config?.excludeFromVram);
+          const tex = analyzeTextureBuffer({
+            buf: primaryBuf,
+            name: group.logicalRelPath.split("/").pop() ?? group.logicalRelPath,
+            sourcePath: group.logicalRelPath,
+            ext,
+            withMipmaps: config?.mipmaps !== false
+          });
+          if (tex) {
+            tex.sha256 = sha256;
+            entry.texture = tex;
+            if (excluded) {
+              entry.excludedFromVram = true;
+              entry.estVramBytes = 0;
+            } else {
+              entry.estVramBytes = tex.estVramBytes;
+            }
           } else {
-            entry.estVramBytes = tex.estVramBytes;
+            unparsedAssets.push({
+              path: group.logicalRelPath,
+              category,
+              reason: `Failed to parse ${ext || "image"} header; VRAM excluded from totals`
+            });
           }
+        } else if (category === "glb") {
+          const glb = ext === ".glb" ? parseGlbBuffer(primaryBuf, group.logicalRelPath) : parseGltfBuffer(primaryBuf, group.logicalRelPath);
+          if (glb) {
+            entry.glb = glb;
+            entry.estVramBytes = glb.totalVramBytes;
+          } else {
+            unparsedAssets.push({
+              path: group.logicalRelPath,
+              category,
+              reason: `Invalid or truncated ${ext} container; geometry & embedded texture VRAM excluded`
+            });
+          }
+        } else if (category === "audio") {
+          entry.audio = parseAudioBuffer(primaryBuf, ext);
+        } else if (category === "html") {
+          const text = primaryBuf.toString("utf8");
+          htmlTexts.push({ path: group.logicalRelPath, text });
+          extractDomImageRefs(text, false, domImageRefs);
+          collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+        } else if (category === "css") {
+          const text = primaryBuf.toString("utf8");
+          extractDomImageRefs(text, true, domImageRefs);
+          collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+        } else if (category === "js") {
+          const text = primaryBuf.toString("utf8");
+          if (jsSamples.length < 8) {
+            jsSamples.push(text.slice(0, 65536));
+          }
+          collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+        } else if (ext === ".json" && primaryBuf.byteLength <= 2 * 1024 * 1024) {
+          collectRemoteAssetUrls(primaryBuf.toString("utf8"), group.logicalRelPath, remoteUrlMap);
         }
-      } else if (category === "glb") {
-        const glb = ext === ".glb" ? parseGlbBuffer(primaryBuf, group.logicalRelPath) : parseGltfBuffer(primaryBuf, group.logicalRelPath);
-        if (glb) {
-          entry.glb = glb;
-          entry.estVramBytes = glb.totalVramBytes;
-        }
-      } else if (category === "audio") {
-        entry.audio = parseAudioBuffer(primaryBuf, ext);
-      } else if (category === "html") {
-        const text = primaryBuf.toString("utf8");
-        htmlTexts.push({ path: group.logicalRelPath, text });
-        extractDomImageRefs(text, false, domImageRefs);
-        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
-      } else if (category === "css") {
-        const text = primaryBuf.toString("utf8");
-        extractDomImageRefs(text, true, domImageRefs);
-        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
-      } else if (category === "js") {
-        const text = primaryBuf.toString("utf8");
-        if (jsSamples.length < 8) {
-          jsSamples.push(text.slice(0, 65536));
-        }
-        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
-      } else if (ext === ".json" && primaryBuf.byteLength <= 2 * 1024 * 1024) {
-        collectRemoteAssetUrls(primaryBuf.toString("utf8"), group.logicalRelPath, remoteUrlMap);
       }
+      return entry;
     }
-    return entry;
-  });
+  );
   const assetByPath = new Map(assets.map((a) => [a.path, a]));
   for (const asset of assets) {
     if (!asset.glb?.externalImageRefs.length) continue;
@@ -3313,8 +3592,31 @@ async function scanBuildDirectory(targetDir, config) {
       for (const ref of domImageRefs) {
         if (lowerPath === ref || lowerPath.endsWith(`/${ref}`) || baseName === ref) {
           asset.texture.slot = "dom-image";
+          const decoded = calcUncompressedVramBytes(
+            asset.texture.width,
+            asset.texture.height,
+            4,
+            false
+          );
+          asset.texture.mipLevels = 1;
+          asset.texture.estVramBytes = decoded.bytes;
+          asset.texture.vramFormula = "DOM RGBA8 decoded bitmap (no mipmaps; excluded from WebGL VRAM)";
+          asset.domImageMemoryBytes = decoded.bytes;
+          asset.estVramBytes = 0;
           break;
         }
+      }
+    }
+  }
+  const engines = detectEngines(assets, jsSamples.join("\n"));
+  if (engines.is2dOnly && config?.mipmaps === void 0) {
+    for (const asset of assets) {
+      if (asset.texture && asset.texture.compression === "uncompressed" && asset.texture.slot !== "dom-image" && !asset.excludedFromVram) {
+        const base = calcUncompressedVramBytes(asset.texture.width, asset.texture.height, 4, false);
+        asset.texture.mipLevels = 1;
+        asset.texture.estVramBytes = base.bytes;
+        asset.texture.vramFormula = "RGBA8 2D sprite (32 bpp, no mipmaps)";
+        asset.estVramBytes = base.bytes;
       }
     }
   }
@@ -3343,7 +3645,6 @@ async function scanBuildDirectory(targetDir, config) {
   const htmlFindings = htmlTexts.map(
     (h) => analyzeHtmlEntry(h.path, h.text, largeWasmPaths)
   );
-  const engines = detectEngines(assets, jsSamples.join("\n"));
   assets.sort((a, b) => b.brotliBytes - a.brotliBytes);
   textures.sort((a, b) => b.estVramBytes - a.estVramBytes);
   return {
@@ -3351,6 +3652,7 @@ async function scanBuildDirectory(targetDir, config) {
     textures,
     htmlFindings,
     remoteAssets,
+    unparsedAssets,
     engines,
     ignoredSourceMaps
   };
@@ -3404,9 +3706,23 @@ function renderTerminalReport(report, top = 8) {
   );
   lines.push(
     `  ${padEnd("Static Asset VRAM", 20)} ${import_picocolors.default.bold(padEnd(formatBytes(totals.estVramBytes), 12))} ${vramBudget ? statusBadge(vramBudget.status) : ""}  ${import_picocolors.default.dim(
-      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)} (excl. RenderTargets)`
+      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)} (scope: ${report.budgetScope}; excl. RenderTargets)`
     )}`
   );
+  if (totals.estDomImageMemoryBytes > 0) {
+    lines.push(
+      `  ${padEnd("DOM Image RAM", 20)} ${import_picocolors.default.bold(padEnd(formatBytes(totals.estDomImageMemoryBytes), 12))} ${import_picocolors.default.dim(
+        "(HTML/CSS <img> bitmap decode; excluded from WebGL VRAM)"
+      )}`
+    );
+  }
+  if (report.unparsedAssets.length > 0) {
+    lines.push(
+      `  ${padEnd("Unparsed Assets", 20)} ${import_picocolors.default.yellow(padEnd(`${report.unparsedAssets.length} file(s)`, 12))} ${import_picocolors.default.yellow("\u26A0 WARN")}  ${import_picocolors.default.dim(
+        report.unparsedAssets.slice(0, 2).map((u) => u.path).join(", ")
+      )}`
+    );
+  }
   const extraBudgets = report.budgets.filter(
     (b) => b.metric !== "brotliTransfer" && b.metric !== "estVram" && b.status !== "pass"
   );
@@ -3442,7 +3758,18 @@ function renderTerminalReport(report, top = 8) {
       );
     }
   }
-  const topTextures = report.textures.slice(0, Math.min(top, 5));
+  if (report.scenes && report.scenes.length > 0) {
+    lines.push("");
+    lines.push(import_picocolors.default.bold("  SCENES BREAKDOWN"));
+    for (const s of report.scenes) {
+      lines.push(
+        `  ${padEnd(s.name, 16)} ${padEnd(formatBytes(s.brotliBytes), 10)} br  ${import_picocolors.default.magenta(
+          `VRAM ${formatBytes(s.estVramBytes)}`
+        )}  ${import_picocolors.default.dim(`(${s.files} files)`)}`
+      );
+    }
+  }
+  const topTextures = report.textures.filter((t) => t.slot !== "dom-image").slice(0, Math.min(top, 5));
   if (topTextures.length > 0) {
     lines.push("");
     lines.push(import_picocolors.default.bold("  TOP GPU VRAM TEXTURES (Disk -> GPU Expansion)"));
@@ -3539,7 +3866,7 @@ function renderMarkdownReport(report, top = 8) {
     STICKY_COMMENT_MARKER,
     `### \u{1FA7B} glxray Build Audit \u2014 ${statusEmoji(report.status)}`,
     "",
-    `> **Preset**: \`${report.preset}\` \xB7 **Network**: \`${report.network.label}\` \xB7 **Files**: ${totals.files} \xB7 **Scan**: ${(report.scanDurationMs / 1e3).toFixed(2)}s`,
+    `> **Preset**: \`${report.preset}\` \xB7 **Scope**: \`${report.budgetScope}\` \xB7 **Network**: \`${report.network.label}\` \xB7 **Files**: ${totals.files} \xB7 **Scan**: ${(report.scanDurationMs / 1e3).toFixed(2)}s`,
     "",
     "| Metric | Current | Delta vs Base | Budget | Status |",
     "| :--- | ---: | ---: | ---: | :---: |"
@@ -3604,6 +3931,12 @@ function renderMarkdownReport(report, top = 8) {
       lines.push("</details>");
     }
   }
+  if (report.unparsedAssets.length > 0) {
+    lines.push("");
+    lines.push(
+      `> \u26A0\uFE0F **Unparsed Assets**: ${report.unparsedAssets.length} file(s) failed header parsing (\`${report.unparsedAssets.slice(0, 3).map((u) => escapePipe(u.path)).join("`, `")}\`) \u2014 their VRAM is excluded from totals.`
+    );
+  }
   if (report.remoteAssets.length > 0) {
     const heavyCount = report.remoteAssets.filter((r) => r.kind === "3d" || r.kind === "wasm").length;
     lines.push("");
@@ -3621,6 +3954,24 @@ function renderMarkdownReport(report, top = 8) {
 // src/reporters/html.ts
 function escapeJsonForScript(obj) {
   return JSON.stringify(obj).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      case "'":
+        return "&#39;";
+      default:
+        return ch;
+    }
+  });
 }
 function buildTreemapData(report) {
   const items = [];
@@ -3692,7 +4043,7 @@ function renderHtmlReport(report) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>glxray Report \u2014 ${report.targetDir}</title>
+<title>glxray Report \u2014 ${escapeHtml(report.targetDir)}</title>
 <style>
   :root {
     --bg: #0b0f17;
@@ -4075,7 +4426,31 @@ document.getElementById('caveats').innerHTML = DATA.caveats.map(c => '<li>' + es
 }
 
 // src/index.ts
-var TOOL_VERSION = "0.1.1";
+var TOOL_VERSION = "0.2.0";
+function matchSimpleGlob(path, pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "::GLOBSTAR::").replace(/\*/g, "[^/]*").replace(/\?/g, ".").replace(/::GLOBSTAR::/g, ".*");
+  return new RegExp(`^${escaped}$`, "i").test(path);
+}
+function buildSceneSummaries(assets, sceneDefs) {
+  if (!sceneDefs || Object.keys(sceneDefs).length === 0) return void 0;
+  const summaries = [];
+  for (const [name, patterns] of Object.entries(sceneDefs)) {
+    let files = 0;
+    let diskBytes = 0;
+    let brotliBytes = 0;
+    let estVramBytes = 0;
+    for (const asset of assets) {
+      if (patterns.some((pat) => matchSimpleGlob(asset.path, pat))) {
+        files++;
+        diskBytes += asset.diskBytes;
+        brotliBytes += asset.brotliBytes;
+        estVramBytes += asset.estVramBytes;
+      }
+    }
+    summaries.push({ name, files, diskBytes, brotliBytes, estVramBytes });
+  }
+  return summaries;
+}
 async function loadConfig(configPath) {
   const path = configPath ? resolve2(configPath) : resolve2(process.cwd(), "glxray.config.json");
   try {
@@ -4103,6 +4478,7 @@ async function analyzeDirectory(options) {
   const config = options.config;
   const presetName = options.preset ?? config?.preset ?? "mobile-ios";
   const networkName = options.network ?? config?.network ?? "4g-typical";
+  const sourceRoot = options.sourceRoot ?? config?.sourceRoot;
   const network = NETWORK_PROFILES[networkName];
   const raw = await scanBuildDirectory(options.targetDir, config);
   const catMap = /* @__PURE__ */ new Map();
@@ -4111,19 +4487,31 @@ async function analyzeDirectory(options) {
   let brotliBytes = 0;
   let estTextureVramBytes = 0;
   let estGeometryVramBytes = 0;
+  let estVramFallbackMaxBytes = 0;
+  let estDomImageMemoryBytes = 0;
   let maxSingleFileBytes = 0;
+  let estimatedBrotliCount = 0;
   for (const asset of raw.assets) {
     diskBytes += asset.diskBytes;
     gzipBytes += asset.gzipBytes;
     brotliBytes += asset.brotliBytes;
+    if (asset.brotliSource === "estimated-from-gzip") estimatedBrotliCount++;
     if (asset.diskBytes > maxSingleFileBytes) {
       maxSingleFileBytes = asset.diskBytes;
     }
+    if (asset.domImageMemoryBytes) {
+      estDomImageMemoryBytes += asset.domImageMemoryBytes;
+    }
     if (asset.glb) {
       estGeometryVramBytes += asset.glb.geometryVramBytes;
-      estTextureVramBytes += asset.glb.embeddedTextures.reduce((s, t) => s + t.estVramBytes, 0);
-    } else if (asset.texture && !asset.excludedFromVram) {
+      estVramFallbackMaxBytes += asset.glb.geometryVramBytes;
+      for (const tex of asset.glb.embeddedTextures) {
+        estTextureVramBytes += tex.estVramBytes;
+        estVramFallbackMaxBytes += tex.estFallbackVramBytes ?? tex.estVramBytes;
+      }
+    } else if (asset.texture && !asset.excludedFromVram && asset.texture.slot !== "dom-image") {
       estTextureVramBytes += asset.texture.estVramBytes;
+      estVramFallbackMaxBytes += asset.texture.estFallbackVramBytes ?? asset.texture.estVramBytes;
     }
     const existing = catMap.get(asset.category) ?? {
       category: asset.category,
@@ -4142,26 +4530,40 @@ async function analyzeDirectory(options) {
   }
   const estVramBytes = estTextureVramBytes + estGeometryVramBytes;
   const maxTextureDimension = raw.textures.reduce(
-    (max, t) => Math.max(max, t.width, t.height),
+    (max, t) => t.slot === "dom-image" ? max : Math.max(max, t.width, t.height),
     0
   );
+  const scenes = buildSceneSummaries(raw.assets, config?.scenes);
+  const entrySceneName = config?.entryScene ?? (scenes?.find((s) => s.name === "boot") ? "boot" : void 0);
+  const entryScene = entrySceneName ? scenes?.find((s) => s.name === entrySceneName) : void 0;
+  const transferForBaseline = entryScene ? entryScene.brotliBytes : brotliBytes;
   const totals = {
     files: raw.assets.length,
     ignoredSourceMaps: raw.ignoredSourceMaps,
+    unparsedCount: raw.unparsedAssets.length,
+    estimatedBrotliCount,
     diskBytes,
     gzipBytes,
     brotliBytes,
     estVramBytes,
     estTextureVramBytes,
     estGeometryVramBytes,
+    estVramFallbackMaxBytes,
+    estDomImageMemoryBytes,
     maxTextureDimension,
     maxSingleFileBytes,
-    estTransferBaselineMs: calcTransferBaselineMs(brotliBytes, network),
+    estTransferBaselineMs: calcTransferBaselineMs(transferForBaseline, network),
     estTransferGzipBaselineMs: calcTransferBaselineMs(gzipBytes, network)
   };
   const byCategory = Array.from(catMap.values()).sort((a, b) => b.brotliBytes - a.brotliBytes);
   const diff = options.compareReport ? computeReportDiff(totals, raw.assets, options.compareReport) : void 0;
-  const { budgets, status, exitCode } = evaluateBudgets(totals, presetName, config, diff);
+  const { budgets, status, exitCode, budgetScope } = evaluateBudgets(
+    totals,
+    presetName,
+    config,
+    diff,
+    entryScene
+  );
   const maxTexDimLimit = config?.budgets?.maxTextureDimension ?? BUDGET_PRESETS[presetName].thresholds.maxTextureDimension ?? 2048;
   const prescriptions = generatePrescriptions(
     raw.assets,
@@ -4169,20 +4571,40 @@ async function analyzeDirectory(options) {
     raw.htmlFindings,
     network,
     maxTexDimLimit,
-    raw.remoteAssets
+    raw.remoteAssets,
+    sourceRoot
   );
+  const presetInfo = BUDGET_PRESETS[presetName];
   const caveats = [
     `Transfer time is a pure network baseline at ${network.label}; excludes JS/Wasm parse & instantiation, HTTP/2 concurrency variance, and GPU shader compilation.`,
-    "Est. Static Asset VRAM estimates decoded texture + geometry buffers only (RGBA8 + mipmaps for uncompressed images; block-accurate mip sum for KTX2) assuming all non-icon textures are loaded together \u2014 it does NOT measure live device peak VRAM (excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and dynamic allocations)."
+    `Est. Static Asset VRAM estimates decoded texture + geometry buffers only (${raw.engines.is2dOnly ? "2D non-mipmapped RGBA8 for detected 2D engine" : "RGBA8 + mipmaps for uncompressed 3D textures; block-accurate mip sum for KTX2"}) \u2014 excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and live device peak.`
   ];
+  if (estVramFallbackMaxBytes > estVramBytes) {
+    caveats.push(
+      `KTX2 software RGBA8 fallback upper bound: ${(estVramFallbackMaxBytes / (1024 * 1024)).toFixed(1)} MB if target GPU lacks compressed texture support (desktop ETC1S may also transcode to 8 bpp BC7 instead of 4 bpp ETC2).`
+    );
+  }
+  if (raw.unparsedAssets.length > 0) {
+    caveats.push(
+      `${raw.unparsedAssets.length} asset(s) failed binary header parsing (${raw.unparsedAssets.slice(0, 3).map((u) => u.path).join(", ")}); their GPU VRAM is NOT included in totals.`
+    );
+  }
+  if (estimatedBrotliCount > 0) {
+    caveats.push(
+      `${estimatedBrotliCount} .gz-only asset(s) had Brotli transfer estimated as gzip \xD7 0.88.`
+    );
+  }
   if (raw.remoteAssets.length > 0) {
     caveats.push(
-      `Detected ${raw.remoteAssets.length} hardcoded remote asset URL(s) in JS/HTML/JSON; remote CDN payloads are not fetched or counted in local Disk/Transfer/VRAM totals.`
+      `Detected ${raw.remoteAssets.length} hardcoded remote asset URL(s) in JS/HTML/JSON; remote CDN payloads are not fetched or counted in local totals.`
     );
+  }
+  if (presetInfo.isHeuristic) {
+    caveats.push(`Preset "${presetName}" uses community heuristic limits (${presetInfo.scopeNote})`);
   }
   if (raw.engines.opaqueContainers.length > 0) {
     caveats.push(
-      `Opaque engine container(s) detected (${raw.engines.opaqueContainers.map((c) => c.path).join(", ")}): v0.1 checks outer compression & platform budgets only without unpacking Unity .data / Godot .pck internals.`
+      `Opaque engine container(s) detected (${raw.engines.opaqueContainers.map((c) => c.path).join(", ")}): v0.2 checks outer delivery compression & platform budgets without unpacking Unity .data / Godot .pck internals.`
     );
   }
   const scanDurationMs = Math.max(1, Math.round(performance.now() - startedAt));
@@ -4193,15 +4615,18 @@ async function analyzeDirectory(options) {
     targetDir: options.targetDir,
     scanDurationMs,
     preset: presetName,
+    budgetScope,
     network,
     status,
     exitCode,
     totals,
     byCategory,
+    scenes,
     budgets,
     engines: raw.engines,
     htmlFindings: raw.htmlFindings,
     remoteAssets: raw.remoteAssets,
+    unparsedAssets: raw.unparsedAssets,
     prescriptions,
     assets: raw.assets,
     textures: raw.textures,
@@ -4282,7 +4707,7 @@ async function run() {
   const comparePath = getInput("compare");
   const jsonOut = getInput("json-out");
   const htmlOut = getInput("html-out");
-  const failOnBudget = getInput("fail-on-budget", "true") !== "false";
+  const failOnBudget = getInput("fail-on-budget", "false") === "true";
   const commentOnPr = getInput("comment", "true") !== "false";
   const githubToken = getInput("github-token") || process.env.GITHUB_TOKEN || "";
   const preset = isValidPreset(presetRaw) ? presetRaw : "mobile-ios";
@@ -4308,13 +4733,20 @@ async function run() {
     await appendFile(process.env.GITHUB_STEP_SUMMARY, `${markdown}
 `, "utf8");
   }
-  if (commentOnPr && githubToken) {
-    await upsertStickyPrComment(markdown, githubToken);
-  }
   await setOutput("status", report.status);
   await setOutput("brotli-bytes", String(report.totals.brotliBytes));
   await setOutput("vram-bytes", String(report.totals.estVramBytes));
   await setOutput("transfer-baseline-ms", String(report.totals.estTransferBaselineMs));
+  if (commentOnPr && githubToken) {
+    try {
+      await upsertStickyPrComment(markdown, githubToken);
+    } catch (err) {
+      process.stderr.write(
+        `::warning::glxray could not post PR comment (common on read-only fork PR tokens): ${err instanceof Error ? err.message : String(err)}
+`
+      );
+    }
+  }
   if (failOnBudget && report.exitCode !== 0) {
     process.stderr.write(`::error::glxray budget gate failed (status=${report.status})
 `);

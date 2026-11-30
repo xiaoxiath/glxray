@@ -29,8 +29,9 @@ Options:
                                 crazygames-mobile, poki, playable-ad
   -n, --network <profile>       Network baseline: 4g-typical (default), fast-4g, slow-4g, wifi
   -c, --config <path>           Path to glxray.config.json
+      --source-root <dir>       Map dist/ paths back to source dir (e.g. public) in commands
       --compare <report.json>   Compare against a previous full JSON report (for PR diffs)
-      --json                    Print token-friendly compact JSON (<2KB) to stdout (AI/CI)
+      --json                    Print compact structured JSON to stdout (AI/CI)
       --out <file.json>         Write full machine-readable JSON report to disk
       --html <file.html>        Write self-contained offline HTML dual-view Treemap report
       --markdown <file.md>      Write GitHub PR Markdown report to disk
@@ -69,6 +70,7 @@ async function main(): Promise<void> {
         preset: { type: 'string', short: 'p' },
         network: { type: 'string', short: 'n' },
         config: { type: 'string', short: 'c' },
+        'source-root': { type: 'string' },
         compare: { type: 'string' },
         json: { type: 'boolean', default: false },
         out: { type: 'string' },
@@ -138,6 +140,7 @@ async function main(): Promise<void> {
       targetDir,
       preset,
       network,
+      sourceRoot: values['source-root'],
       config,
       compareReport,
       top,

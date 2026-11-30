@@ -36,8 +36,12 @@ export const NETWORK_PROFILES: Record<NetworkProfileName, NetworkProfile> = {
 export const BUDGET_PRESETS: Record<PresetName, BudgetPreset> = {
   'mobile-ios': {
     name: 'mobile-ios',
-    label: 'Mobile iOS Safari / WKWebView',
-    description: 'Guards against iOS Jetsam VRAM OOM crashes and sluggish mobile first load.',
+    label: 'Mobile iOS Safari / WKWebView (Heuristic)',
+    description:
+      'Community safety heuristic (not an official Apple spec; iOS Jetsam limits total unified process memory).',
+    isHeuristic: true,
+    scopeNote:
+      'For multi-level or lazy-loaded apps, configure scenes + entryScene in glxray.config.json so budgets evaluate active scene memory instead of the entire dist/ directory.',
     thresholds: {
       transferWarnBytes: 8 * MB,
       transferFailBytes: 15 * MB,
@@ -49,7 +53,12 @@ export const BUDGET_PRESETS: Record<PresetName, BudgetPreset> = {
   'youtube-playables': {
     name: 'youtube-playables',
     label: 'YouTube Playables',
-    description: 'Enforces YouTube Playables hard limits (<30 MiB initial, <=30 MB single file, <=250 MB total).',
+    description:
+      'YouTube Playables certification limits (<30 MiB initial load to gameReady, <=30 MB single file, <=250 MB total bundle).',
+    isHeuristic: false,
+    sourceUrl: 'https://developers.google.com/youtube/gaming/playables/certification/requirements_stability',
+    scopeNote:
+      'YouTube measures initial bundle size until gameReady; configure entryScene in glxray.config.json if your build includes lazy-loaded levels.',
     thresholds: {
       transferWarnBytes: 15 * MB,
       transferFailBytes: 30 * MB,
@@ -63,7 +72,12 @@ export const BUDGET_PRESETS: Record<PresetName, BudgetPreset> = {
   'crazygames-mobile': {
     name: 'crazygames-mobile',
     label: 'CrazyGames Mobile Homepage',
-    description: 'Enforces CrazyGames mobile homepage cap (<=20 MB initial, <=250 MB total, <=1,500 files).',
+    description:
+      'CrazyGames technical requirements (<=20 MB mobile homepage initial download, <=250 MB total bundle, <=1,500 files).',
+    isHeuristic: false,
+    sourceUrl: 'https://docs.crazygames.com/requirements/technical/',
+    scopeNote:
+      'Applies to initial download; configure entryScene in glxray.config.json for streamed/lazy levels.',
     thresholds: {
       transferWarnBytes: 15 * MB,
       transferFailBytes: 20 * MB,
@@ -76,8 +90,13 @@ export const BUDGET_PRESETS: Record<PresetName, BudgetPreset> = {
   },
   poki: {
     name: 'poki',
-    label: 'Poki Web Games',
-    description: 'Targets fast sub-8s loading (~5-8 MB initial payload) to prevent player bounce.',
+    label: 'Poki Web Games (Advisory)',
+    description:
+      'Poki loading best-practice targets (~5-8 MB initial payload for fast time-to-play; VRAM limits are heuristic).',
+    isHeuristic: true,
+    sourceUrl: 'https://sdk.poki.com/technical-requirements.html',
+    scopeNote:
+      'Configure entryScene in glxray.config.json if non-initial levels are loaded lazily.',
     thresholds: {
       transferWarnBytes: 5 * MB,
       transferFailBytes: 8 * MB,
@@ -89,8 +108,11 @@ export const BUDGET_PRESETS: Record<PresetName, BudgetPreset> = {
   },
   'playable-ad': {
     name: 'playable-ad',
-    label: 'HTML5 Playable Ad',
-    description: 'Strict ad-network payload budget (<=5 MB, <=128 MB VRAM, max 1024px textures).',
+    label: 'HTML5 Playable Ad (Heuristic)',
+    description:
+      'Typical ad-network payload ceiling (<=5 MB, <=128 MB static VRAM heuristic, <=1024px textures).',
+    isHeuristic: true,
+    scopeNote: 'Playable ads normally ship all assets upfront in one bundle.',
     thresholds: {
       transferWarnBytes: 2 * MB,
       transferFailBytes: 5 * MB,

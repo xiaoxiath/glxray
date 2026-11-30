@@ -15,6 +15,25 @@ function escapeJsonForScript(obj: unknown): string {
   return JSON.stringify(obj).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 }
 
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      case "'":
+        return '&#39;';
+      default:
+        return ch;
+    }
+  });
+}
+
 function buildTreemapData(report: ScanReport): TreemapDatum[] {
   const items: TreemapDatum[] = [];
 
@@ -106,7 +125,7 @@ export function renderHtmlReport(report: ScanReport): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>glxray Report — ${report.targetDir}</title>
+<title>glxray Report — ${escapeHtml(report.targetDir)}</title>
 <style>
   :root {
     --bg: #0b0f17;

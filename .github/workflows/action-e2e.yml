@@ -38,6 +38,8 @@ jobs:
             fs.writeFileSync("/tmp/pr-dist/app.js", "import * as THREE from \"three\"; console.log(THREE.WebGLRenderer);");
             fs.writeFileSync("/tmp/pr-dist/assets/albedo.png", makePng(1024, 1024));
             fs.writeFileSync("/tmp/pr-dist/assets/hero_4k.png", makePng(4096, 4096));
+
+            fs.writeFileSync("/tmp/regression-config.json", JSON.stringify({ maxVramRegressionBytes: 1024 }));
           '
 
       - name: Produce base report JSON
@@ -57,7 +59,7 @@ jobs:
             });
           '
 
-      - name: Run glxray GitHub Action with PR Sticky Comment & Diff
+      - name: Run glxray GitHub Action with PR Sticky Comment & Diff (advisory default)
         id: glxray
         uses: ./
         with:
@@ -66,12 +68,22 @@ jobs:
           compare: /tmp/base-report.json
           html-out: /tmp/pr-glxray-report.html
           comment: 'true'
-          fail-on-budget: 'false'
 
-      - name: Assert Action outputs & HTML artifact
+      - name: Assert outputs, HTML artifact, and hard regression gate failure
         run: |
           echo "status=${{ steps.glxray.outputs.status }}"
           echo "vram-bytes=${{ steps.glxray.outputs.vram-bytes }}"
           test "${{ steps.glxray.outputs.status }}" = "warn"
           test -s /tmp/pr-glxray-report.html
           grep -q "Static Asset VRAM" /tmp/pr-glxray-report.html
+
+          # Verify regression gate exits 1 when VRAM delta exceeds threshold
+          set +e
+          INPUT_DIR=/tmp/pr-dist INPUT_PRESET=mobile-ios INPUT_CONFIG=/tmp/regression-config.json INPUT_COMPARE=/tmp/base-report.json INPUT_COMMENT=false "INPUT_FAIL-ON-BUDGET=true" node dist/action.mjs
+          rc_diff=$?
+          # Verify missing baseline exits 1 instead of silently passing
+          INPUT_DIR=/tmp/pr-dist INPUT_PRESET=mobile-ios INPUT_CONFIG=/tmp/regression-config.json INPUT_COMMENT=false "INPUT_FAIL-ON-BUDGET=true" node dist/action.mjs
+          rc_missing=$?
+          set -e
+          test "$rc_diff" -eq 1
+          test "$rc_missing" -eq 1

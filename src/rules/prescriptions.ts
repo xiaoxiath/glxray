@@ -8,6 +8,7 @@ import type {
   PrescriptionSeverity,
   RemoteAssetRef,
   TextureInfo,
+  TextureSlot,
 } from '../types.js';
 
 const SEVERITY_RANK: Record<PrescriptionSeverity, number> = {
@@ -26,8 +27,41 @@ function needsUastc(tex: TextureInfo): boolean {
   );
 }
 
-function shellQuote(p: string): string {
-  return /^[a-zA-Z0-9._/\-]+$/.test(p) ? p : `"${p.replace(/"/g, '\\"')}"`;
+function slotToGltfTransformPattern(slot: TextureSlot): string | null {
+  switch (slot) {
+    case 'baseColor':
+      return 'baseColorTexture';
+    case 'normal':
+      return 'normalTexture';
+    case 'metallicRoughness':
+      return 'metallicRoughnessTexture';
+    case 'occlusion':
+      return 'occlusionTexture';
+    case 'emissive':
+      return 'emissiveTexture';
+    default:
+      return null;
+  }
+}
+
+/**
+ * POSIX-safe single-quote escaping: blocks $(), backticks, $VAR, and backslash expansion.
+ */
+export function shellQuote(p: string): string {
+  if (/^[a-zA-Z0-9._/\-:]+$/.test(p)) return p;
+  return `'${p.replace(/'/g, "'\\''")}'`;
+}
+
+function resolveSourceTarget(relPath: string, sourceRoot?: string): string {
+  if (!sourceRoot) return relPath;
+  const cleanRoot = sourceRoot.replace(/\/+$/, '');
+  return `${cleanRoot}/${relPath.replace(/^\/+/, '')}`;
+}
+
+function formatSlotsGlob(slots: string[]): string {
+  const unique = Array.from(new Set(slots)).sort();
+  if (unique.length === 1) return unique[0]!;
+  return `{${unique.join(',')}}`;
 }
 
 export function generatePrescriptions(
@@ -37,16 +71,206 @@ export function generatePrescriptions(
   network: NetworkProfile,
   maxTextureDimension = 2048,
   remoteAssets: RemoteAssetRef[] = [],
+  sourceRoot?: string,
 ): Prescription[] {
   const prescriptions: Prescription[] = [];
   let seq = 1;
   const nextId = () => `RX-${String(seq++).padStart(2, '0')}`;
 
-  // 1 & 2. Texture VRAM bombs: oversized (>maxDim) and/or uncompressed RGBA8
-  for (const tex of textures) {
-    const maxDim = Math.max(tex.width, tex.height);
+  // 1. Combined, non-conflicting optimization pipeline PER GLB (never clobbers out.glb!)
+  for (const asset of assets) {
+    if (!asset.glb) continue;
+    const glb = asset.glb;
+    const srcPath = resolveSourceTarget(asset.path, sourceRoot);
+    const outPath = srcPath.replace(/\.(glb|gltf)$/i, '.opt.glb');
+    const srcQ = shellQuote(srcPath);
+    const outQ = shellQuote(outPath);
 
-    // Rule 3: Oversized HDR/EXR environment maps
+    let needsResize = false;
+    const uastcSlots = new Set<string>();
+    const etc1sSlots = new Set<string>();
+    let hasUnknownUastc = false;
+    let hasUnknownEtc1s = false;
+    let totalSaveVram = 0;
+    let totalSaveTransfer = 0;
+    let worstTexVram = 0;
+    const texHighlights: string[] = [];
+
+    for (const tex of glb.embeddedTextures) {
+      if (tex.compression !== 'uncompressed') continue;
+      const maxDim = Math.max(tex.width, tex.height);
+      const isOversized = maxDim > maxTextureDimension;
+      const isHeavy = tex.estVramBytes >= 4 * MB;
+      if (!isOversized && !isHeavy) continue;
+
+      if (isOversized) needsResize = true;
+      if (tex.estVramBytes > worstTexVram) worstTexVram = tex.estVramBytes;
+
+      const uastc = needsUastc(tex);
+      const scale = isOversized ? maxTextureDimension / maxDim : 1;
+      const newW = Math.max(4, Math.round(tex.width * scale));
+      const newH = Math.max(4, Math.round(tex.height * scale));
+      const targetVram = calcBlockCompressedVramBytes(
+        newW,
+        newH,
+        4,
+        4,
+        uastc ? 16 : 8,
+        fullMipLevelCount(newW, newH),
+      );
+      totalSaveVram += Math.max(0, tex.estVramBytes - targetVram);
+
+      const transferFactor = isOversized
+        ? 0.55
+        : tex.format === 'png'
+          ? uastc
+            ? 0.35
+            : 0.65
+          : uastc
+            ? 0
+            : 0.2;
+      totalSaveTransfer += Math.round(tex.diskBytes * transferFactor);
+
+      const gltfSlot = slotToGltfTransformPattern(tex.slot);
+      if (uastc) {
+        if (gltfSlot) uastcSlots.add(gltfSlot);
+        else hasUnknownUastc = true;
+      } else {
+        if (gltfSlot) etc1sSlots.add(gltfSlot);
+        else hasUnknownEtc1s = true;
+      }
+
+      if (texHighlights.length < 3) {
+        texHighlights.push(
+          `${tex.name} (${tex.width}x${tex.height} ${tex.format.toUpperCase()} -> ${formatBytes(tex.estVramBytes)} VRAM)`,
+        );
+      }
+    }
+
+    const needsMeshopt = !glb.hasDraco && !glb.hasMeshopt && glb.geometryDiskBytes >= 500 * KB;
+    const needsAnimOpt = !glb.hasMeshopt && glb.animationDiskBytes >= 500 * KB;
+
+    if (needsMeshopt) {
+      totalSaveTransfer += Math.round(glb.geometryDiskBytes * 0.65);
+    }
+    if (needsAnimOpt) {
+      const scaleBr = asset.diskBytes > 0 ? asset.brotliBytes / asset.diskBytes : 1;
+      totalSaveTransfer += Math.round(glb.animationDiskBytes * scaleBr * 0.5);
+    }
+
+    const hasTextureWork =
+      needsResize ||
+      uastcSlots.size > 0 ||
+      etc1sSlots.size > 0 ||
+      hasUnknownUastc ||
+      hasUnknownEtc1s;
+
+    if (!hasTextureWork && !needsMeshopt && !needsAnimOpt) continue;
+
+    // Build ONE sequential, non-conflicting command chain (first step src -> out, subsequent out -> out)
+    const steps: string[] = [];
+    const prerequisites: string[] = [];
+    const slotsUsed: string[] = [];
+    const ioArgs = () => (steps.length === 0 ? `${srcQ} ${outQ}` : `${outQ} ${outQ}`);
+
+    if (needsResize) {
+      steps.push(
+        `npx @gltf-transform/cli resize ${ioArgs()} --width ${maxTextureDimension} --height ${maxTextureDimension}`,
+      );
+    }
+
+    const hasBothKtxModes =
+      (uastcSlots.size > 0 || hasUnknownUastc) && (etc1sSlots.size > 0 || hasUnknownEtc1s);
+
+    if (uastcSlots.size > 0 || hasUnknownUastc) {
+      prerequisites.push('KTX-Software (toktx)', 'Three.js/Babylon KTX2Loader');
+      if (hasBothKtxModes && uastcSlots.size > 0 && !hasUnknownUastc) {
+        const glob = formatSlotsGlob(Array.from(uastcSlots));
+        slotsUsed.push(`uastc:${glob}`);
+        steps.push(`npx @gltf-transform/cli uastc ${ioArgs()} --slots ${shellQuote(glob)}`);
+      } else {
+        // If all textures need UASTC or unknown slots exist alongside UASTC, run UASTC cleanly without clobbering
+        slotsUsed.push('uastc:*');
+        steps.push(`npx @gltf-transform/cli uastc ${ioArgs()}`);
+      }
+    }
+
+    if (etc1sSlots.size > 0 || hasUnknownEtc1s) {
+      if (!prerequisites.includes('KTX-Software (toktx)')) {
+        prerequisites.push('KTX-Software (toktx)', 'Three.js/Babylon KTX2Loader');
+      }
+      if (hasBothKtxModes && uastcSlots.size > 0 && !hasUnknownUastc && etc1sSlots.size > 0) {
+        const glob = formatSlotsGlob(Array.from(etc1sSlots));
+        slotsUsed.push(`etc1s:${glob}`);
+        steps.push(`npx @gltf-transform/cli etc1s ${ioArgs()} --slots ${shellQuote(glob)}`);
+      } else if (!hasBothKtxModes) {
+        slotsUsed.push('etc1s:*');
+        steps.push(`npx @gltf-transform/cli etc1s ${ioArgs()}`);
+      }
+    }
+
+    if (needsAnimOpt) {
+      steps.push(`npx @gltf-transform/cli resample ${ioArgs()}`);
+    }
+    if (needsMeshopt || needsAnimOpt) {
+      prerequisites.push('MeshoptDecoder (EXT_meshopt_compression)');
+      steps.push(`npx @gltf-transform/cli meshopt ${ioArgs()}`);
+    }
+
+    const severity: PrescriptionSeverity =
+      worstTexVram >= 40 * MB || totalSaveVram >= 80 * MB
+        ? 'critical'
+        : worstTexVram >= 16 * MB || totalSaveVram >= 20 * MB || glb.geometryDiskBytes >= 3 * MB
+          ? 'high'
+          : 'medium';
+
+    const parts: string[] = [];
+    if (texHighlights.length > 0) parts.push(`textures: ${texHighlights.join(', ')}`);
+    if (needsMeshopt) parts.push(`uncompressed mesh ${formatBytes(glb.geometryDiskBytes)}`);
+    if (needsAnimOpt) {
+      parts.push(`${glb.animationCount} animation clip(s) ${formatBytes(glb.animationDiskBytes)}`);
+    }
+
+    const sourceHint = sourceRoot
+      ? `Edit source under ${sourceRoot}/ (not dist/).`
+      : 'Run on your source asset (e.g. public/), not dist/ build output.';
+    const prereqNote = prerequisites.length
+      ? ` Requires: ${prerequisites.join(' + ')}.`
+      : '';
+
+    const title = hasTextureWork
+      ? `Optimize GLB (${formatBytes(asset.diskBytes)} disk -> ${formatBytes(glb.totalVramBytes)} static VRAM)`
+      : needsAnimOpt
+        ? `Heavy GLB animation tracks (${formatBytes(glb.animationDiskBytes)} raw across ${glb.animationCount} clip(s))`
+        : `Uncompressed GLB mesh buffers (${formatBytes(glb.geometryDiskBytes)}, ${glb.triangleCount.toLocaleString()} tris)`;
+
+    prescriptions.push({
+      id: nextId(),
+      rule: hasTextureWork
+        ? 'GLB_OPTIMIZE_PIPELINE'
+        : needsAnimOpt
+          ? 'GLB_HEAVY_ANIMATIONS'
+          : 'GLB_NO_GEOMETRY_COMPRESSION',
+      severity,
+      target: asset.path,
+      sourceTarget: sourceRoot ? srcPath : undefined,
+      slots: slotsUsed.length ? slotsUsed : undefined,
+      prerequisites: prerequisites.length ? prerequisites : undefined,
+      title,
+      detail: `${parts.join(' · ')}. ${sourceHint}${prereqNote}`,
+      estSaveTransferBytes: totalSaveTransfer,
+      estSaveVramBytes: totalSaveVram,
+      estSaveTransferMs: calcTransferDeltaMs(totalSaveTransfer, network),
+      command: steps.join(' && '),
+    });
+  }
+
+  // 2. Standalone textures, HDR/EXR environment maps, and DOM images (non-GLB-embedded)
+  for (const tex of textures) {
+    if (tex.embeddedIn) continue;
+    const maxDim = Math.max(tex.width, tex.height);
+    const srcPath = resolveSourceTarget(tex.sourcePath, sourceRoot);
+
     if (tex.compression === 'hdr-float') {
       if (maxDim > 2048 || tex.estVramBytes >= 16 * MB) {
         const targetW = Math.min(tex.width, 1024);
@@ -59,19 +283,20 @@ export function generatePrescriptions(
           rule: 'HDR_OVERSIZED',
           severity: tex.estVramBytes >= 32 * MB ? 'critical' : 'high',
           target: tex.sourcePath,
+          sourceTarget: sourceRoot ? srcPath : undefined,
+          prerequisites: ['ffmpeg'],
           title: `Oversized ${tex.format.toUpperCase()} environment map (${tex.width}x${tex.height})`,
           detail: `Disk ${formatBytes(tex.diskBytes)} expands to ${formatBytes(tex.estVramBytes)} RGBA16F VRAM (+PMREM). Downsample IBL env map to ${targetW}x${targetH}.`,
           estSaveTransferBytes: saveTransfer,
           estSaveVramBytes: saveVram,
           estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-          command: `ffmpeg -i ${shellQuote(tex.sourcePath)} -vf scale=${targetW}:${targetH} env_1k.${tex.format}`,
+          command: `ffmpeg -i ${shellQuote(srcPath)} -vf scale=${targetW}:${targetH} ${shellQuote(`env_1k.${tex.format}`)}`,
         });
       }
       continue;
     }
 
     if (tex.compression !== 'uncompressed') {
-      // Already KTX2 compressed, only warn if resolution is huge (>maxTextureDimension)
       if (maxDim > maxTextureDimension) {
         const scale = maxTextureDimension / maxDim;
         const newW = Math.max(4, Math.round(tex.width * scale));
@@ -84,6 +309,7 @@ export function generatePrescriptions(
           rule: 'TEXTURE_OVERSIZED',
           severity: saveVram >= 16 * MB ? 'high' : 'medium',
           target: tex.sourcePath,
+          sourceTarget: sourceRoot ? srcPath : undefined,
           title: `Oversized KTX2 texture (${tex.width}x${tex.height} > ${maxTextureDimension}px)`,
           detail: `Downscaling to ${newW}x${newH} cuts GPU VRAM by ${formatBytes(saveVram)} on mobile devices.`,
           estSaveTransferBytes: saveTransfer,
@@ -96,10 +322,9 @@ export function generatePrescriptions(
 
     const isOversized = maxDim > maxTextureDimension;
     const isHeavyUncompressed = tex.estVramBytes >= 4 * MB;
-
     if (!isOversized && !isHeavyUncompressed) continue;
 
-    // Confirmed HTML <img> or CSS url() image: recommend resize + WebP (NOT KTX2!)
+    // Confirmed HTML <img> or CSS url() image: recommend resize + WebP (NOT KTX2)
     if (tex.slot === 'dom-image') {
       if (!isOversized && (tex.format === 'webp' || tex.format === 'avif')) {
         continue;
@@ -110,7 +335,9 @@ export function generatePrescriptions(
       const newH = Math.max(4, Math.round(tex.height * scale));
       const targetMem = Math.round(tex.estVramBytes * scale * scale);
       const saveMem = Math.max(0, tex.estVramBytes - targetMem);
-      const saveTransfer = Math.round(tex.diskBytes * (isOversized ? 0.6 : tex.format === 'png' ? 0.55 : 0.25));
+      const saveTransfer = Math.round(
+        tex.diskBytes * (isOversized ? 0.6 : tex.format === 'png' ? 0.55 : 0.25),
+      );
       const outWebp = `${tex.name.replace(/\.[^.]+$/, '')}.webp`;
       const scaleFilter = isOversized ? `-vf scale=${newW}:${newH} ` : '';
       prescriptions.push({
@@ -118,16 +345,20 @@ export function generatePrescriptions(
         rule: isOversized ? 'DOM_IMAGE_OVERSIZED' : 'DOM_IMAGE_UNOPTIMIZED',
         severity: tex.estVramBytes >= 40 * MB ? 'high' : 'medium',
         target: tex.sourcePath,
+        sourceTarget: sourceRoot ? srcPath : undefined,
+        prerequisites: ['ffmpeg'],
         title: isOversized
           ? `Oversized DOM image (${tex.width}x${tex.height} ${tex.format.toUpperCase()})`
           : `Heavy DOM ${tex.format.toUpperCase()} image (${tex.width}x${tex.height})`,
-        detail: `Referenced by HTML/CSS (not KTX2-compatible). Disk ${formatBytes(tex.diskBytes)} decodes to ~${formatBytes(tex.estVramBytes)} raster memory. ${
-          isOversized ? `Resize to ${newW}x${newH} and convert to WebP/AVIF.` : 'Convert to WebP/AVIF to shrink transfer.'
+        detail: `Referenced by HTML/CSS (excluded from WebGL VRAM; not KTX2-compatible). Disk ${formatBytes(tex.diskBytes)} decodes to ~${formatBytes(tex.estVramBytes)} bitmap RAM. ${
+          isOversized
+            ? `Resize to ${newW}x${newH} and convert to WebP/AVIF.`
+            : 'Convert to WebP/AVIF to shrink transfer.'
         }`,
         estSaveTransferBytes: saveTransfer,
         estSaveVramBytes: saveMem,
         estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-        command: `ffmpeg -i ${shellQuote(tex.sourcePath)} ${scaleFilter}-quality 82 ${shellQuote(outWebp)}`,
+        command: `ffmpeg -i ${shellQuote(srcPath)} ${scaleFilter}-quality 82 ${shellQuote(outWebp)}`,
       });
       continue;
     }
@@ -137,7 +368,7 @@ export function generatePrescriptions(
     const scale = isOversized ? targetDim / maxDim : 1;
     const newW = Math.max(4, Math.round(tex.width * scale));
     const newH = Math.max(4, Math.round(tex.height * scale));
-    const targetBpb = uastc ? 16 : 8; // UASTC -> ASTC4x4/BC7 (8 bpp), ETC1S -> ETC2/BC1 (4 bpp)
+    const targetBpb = uastc ? 16 : 8;
     const targetVram = calcBlockCompressedVramBytes(
       newW,
       newH,
@@ -147,7 +378,6 @@ export function generatePrescriptions(
       fullMipLevelCount(newW, newH),
     );
     const saveVram = Math.max(0, tex.estVramBytes - targetVram);
-    // Conservative transfer estimate: resizing shrinks PNG/JPG sharply; UASTC+Zstd is often similar or slightly smaller than PNG, bigger than aggressive JPG
     const transferFactor = isOversized
       ? 0.55
       : tex.format === 'png'
@@ -160,38 +390,29 @@ export function generatePrescriptions(
     const saveTransfer = Math.round(tex.diskBytes * transferFactor);
     const ktxMode = uastc ? 'uastc' : 'etc1s';
 
-    let command: string;
-    if (tex.embeddedIn) {
-      const glbQ = shellQuote(tex.embeddedIn);
-      command = isOversized
-        ? `npx @gltf-transform/cli resize ${glbQ} out.glb --width ${targetDim} --height ${targetDim} && npx @gltf-transform/cli ${ktxMode} out.glb out.glb`
-        : `npx @gltf-transform/cli ${ktxMode} ${glbQ} out.glb`;
-    } else {
-      const inQ = shellQuote(tex.sourcePath);
-      const outName = `${tex.name.replace(/\.[^.]+$/, '')}.ktx2`;
-      const resizeFlag = isOversized ? ` --resize ${newW}x${newH}` : '';
-      command = uastc
-        ? `toktx --t2 --encode uastc --zcmp 18 --genmipmap${resizeFlag} ${shellQuote(outName)} ${inQ}`
-        : `toktx --t2 --encode etc1s --clevel 2 --qlevel 128 --genmipmap${resizeFlag} ${shellQuote(outName)} ${inQ}`;
-    }
+    const outName = `${tex.name.replace(/\.[^.]+$/, '')}.ktx2`;
+    const resizeFlag = isOversized ? ` --resize ${newW}x${newH}` : '';
+    const command = uastc
+      ? `toktx --t2 --encode uastc --zcmp 18 --genmipmap${resizeFlag} ${shellQuote(outName)} ${shellQuote(srcPath)}`
+      : `toktx --t2 --encode etc1s --clevel 2 --qlevel 128 --genmipmap${resizeFlag} ${shellQuote(outName)} ${shellQuote(srcPath)}`;
 
     const isTrueVramBomb = tex.estVramBytes >= 16 * MB;
     const severity: PrescriptionSeverity =
-      tex.estVramBytes >= 40 * MB
-        ? 'critical'
-        : isTrueVramBomb
-          ? 'high'
-          : 'medium';
+      tex.estVramBytes >= 40 * MB ? 'critical' : isTrueVramBomb ? 'high' : 'medium';
 
     const slotNote = tex.slot !== 'standalone' && tex.slot !== 'unknown' ? ` [${tex.slot}]` : '';
-    const domCaveat = !tex.embeddedIn && tex.slot === 'standalone'
-      ? ' (If rendered via DOM <img> instead of WebGL, resize & use WebP/AVIF rather than KTX2.)'
-      : '';
+    const domCaveat =
+      tex.slot === 'standalone'
+        ? ' (If rendered via DOM <img> instead of WebGL, resize & use WebP/AVIF rather than KTX2.)'
+        : '';
+
     prescriptions.push({
       id: nextId(),
       rule: isOversized ? 'VRAM_BOMB_RESIZE_AND_KTX2' : 'TEXTURE_UNCOMPRESSED_GPU',
       severity,
       target: tex.sourcePath,
+      sourceTarget: sourceRoot ? srcPath : undefined,
+      prerequisites: ['KTX-Software (toktx)', 'Three.js/Babylon KTX2Loader'],
       title: isOversized
         ? isTrueVramBomb
           ? `VRAM bomb: ${tex.width}x${tex.height} uncompressed ${tex.format.toUpperCase()}${slotNote}`
@@ -207,70 +428,37 @@ export function generatePrescriptions(
     });
   }
 
-  // 4. Uncompressed GLB geometry & heavy animation keyframe tracks
-  for (const asset of assets) {
-    if (!asset.glb) continue;
-    const { hasDraco, hasMeshopt, geometryDiskBytes, animationDiskBytes, animationCount, triangleCount } =
-      asset.glb;
-    if (!hasDraco && !hasMeshopt && geometryDiskBytes >= 500 * KB) {
-      const saveTransfer = Math.round(geometryDiskBytes * 0.65);
-      prescriptions.push({
-        id: nextId(),
-        rule: 'GLB_NO_GEOMETRY_COMPRESSION',
-        severity: geometryDiskBytes >= 3 * MB ? 'high' : 'medium',
-        target: asset.path,
-        title: `Uncompressed GLB mesh buffers (${formatBytes(geometryDiskBytes)}, ${triangleCount.toLocaleString()} tris)`,
-        detail: `No Draco or Meshopt geometry compression detected. Meshopt or Draco typically shrinks mesh payloads by 60-75%.`,
-        estSaveTransferBytes: saveTransfer,
-        estSaveVramBytes: 0,
-        estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-        command: `npx @gltf-transform/cli meshopt ${shellQuote(asset.path)} out.glb`,
-      });
-    }
-    if (!hasMeshopt && animationDiskBytes >= 500 * KB) {
-      const scaleBr = asset.diskBytes > 0 ? asset.brotliBytes / asset.diskBytes : 1;
-      const animTransfer = Math.round(animationDiskBytes * scaleBr);
-      const saveTransfer = Math.round(animTransfer * 0.5);
-      prescriptions.push({
-        id: nextId(),
-        rule: 'GLB_HEAVY_ANIMATIONS',
-        severity: animationDiskBytes >= 2 * MB ? 'high' : 'medium',
-        target: asset.path,
-        title: `Heavy GLB animation tracks (${formatBytes(animationDiskBytes)} raw across ${animationCount} clip(s))`,
-        detail: `Keyframe buffers dominate this GLB without EXT_meshopt_compression. Resampling/deduplicating keyframes + Meshopt typically cuts animation payload by 40-60%.`,
-        estSaveTransferBytes: saveTransfer,
-        estSaveVramBytes: 0,
-        estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-        command: `npx @gltf-transform/cli resample ${shellQuote(asset.path)} out.glb && npx @gltf-transform/cli meshopt out.glb out.glb`,
-      });
-    }
-  }
-
-  // 5. Uncompressed WAV audio
+  // 3. Uncompressed WAV audio
   for (const asset of assets) {
     if (!asset.audio?.isUncompressedPcm || asset.diskBytes < 100 * KB) continue;
     const estOggBytes = asset.audio.durationSec
-      ? Math.round(asset.audio.durationSec * 16_000) // ~128 kbps
+      ? Math.round(asset.audio.durationSec * 16_000)
       : Math.round(asset.diskBytes * 0.12);
     const saveTransfer = Math.max(0, asset.brotliBytes - estOggBytes);
     if (saveTransfer < 64 * KB) continue;
-    const outAudio = `${asset.path.replace(/\.wav$/i, '')}.ogg`;
+    const srcPath = resolveSourceTarget(asset.path, sourceRoot);
+    const outAudio = `${srcPath.replace(/\.wav$/i, '')}.ogg`;
     prescriptions.push({
       id: nextId(),
       rule: 'AUDIO_UNCOMPRESSED_WAV',
       severity: asset.diskBytes >= 2 * MB ? 'high' : 'medium',
       target: asset.path,
+      sourceTarget: sourceRoot ? srcPath : undefined,
+      prerequisites: ['ffmpeg'],
       title: `Uncompressed PCM WAV audio (${formatBytes(asset.diskBytes)})`,
       detail: `Transcoding to 128 kbps OGG/Opus or MP3 saves ~${formatBytes(saveTransfer)} transfer.`,
       estSaveTransferBytes: saveTransfer,
       estSaveVramBytes: 0,
       estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
-      command: `ffmpeg -i ${shellQuote(asset.path)} -c:a libvorbis -b:a 128k ${shellQuote(outAudio)}`,
+      command: `ffmpeg -i ${shellQuote(srcPath)} -c:a libvorbis -b:a 128k ${shellQuote(outAudio)}`,
     });
   }
 
-  // 6. Duplicate assets & duplicate embedded textures by SHA-256
-  const hashGroups = new Map<string, { path: string; diskBytes: number; brotliBytes: number; vramBytes: number }[]>();
+  // 4. Duplicate assets & duplicate embedded textures by SHA-256
+  const hashGroups = new Map<
+    string,
+    { path: string; diskBytes: number; brotliBytes: number; vramBytes: number }[]
+  >();
   for (const asset of assets) {
     if (asset.diskBytes < 50 * KB) continue;
     const list = hashGroups.get(asset.sha256) ?? [];
@@ -317,9 +505,7 @@ export function generatePrescriptions(
     });
   }
 
-  // 7. Missing Brotli precompression only where modern CDNs fail or leave major savings:
-  //    - Unity .data / Godot .pck (>= 1 MB): skipped by default MIME allowlists on Cloudflare & CloudFront
-  //    - Huge .wasm (>= 10 MB): exceeds CloudFront's 10 MB auto-compression cap; q11 beats CF dynamic q4
+  // 5. Missing Brotli precompression only where modern CDNs fail or leave major savings
   for (const asset of assets) {
     if (asset.hasPrecompressedBr) continue;
     const compressibleDelta = asset.diskBytes - asset.brotliBytes;
@@ -354,7 +540,7 @@ export function generatePrescriptions(
     }
   }
 
-  // 8. HTML critical path blocking scripts (skip Wasm preload suggestions to avoid preloading lazy/fallback Wasm)
+  // 6. HTML critical path blocking scripts
   for (const finding of htmlFindings) {
     if (finding.blockingScripts.length > 0) {
       prescriptions.push({
@@ -371,7 +557,7 @@ export function generatePrescriptions(
     }
   }
 
-  // 9. Heavy unsplit JS chunks (raised to 600 KB brotli to avoid false positives on standard Three/Babylon bundles)
+  // 7. Heavy unsplit JS chunks
   for (const asset of assets) {
     if (asset.category === 'js' && asset.brotliBytes >= 600 * KB) {
       prescriptions.push({
@@ -388,7 +574,7 @@ export function generatePrescriptions(
     }
   }
 
-  // 10. Unaudited remote CDN 3D / Wasm assets referenced in JS/HTML/JSON
+  // 8. Unaudited remote CDN 3D / Wasm assets referenced in JS/HTML/JSON
   const heavyRemote = remoteAssets.filter((r) => r.kind === '3d' || r.kind === 'wasm');
   if (heavyRemote.length > 0) {
     const sampleUrls = heavyRemote
@@ -417,7 +603,6 @@ export function generatePrescriptions(
     return scoreB - scoreA;
   });
 
-  // Re-number sequentially after sorting
   prescriptions.forEach((p, idx) => {
     p.id = `RX-${String(idx + 1).padStart(2, '0')}`;
   });

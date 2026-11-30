@@ -6,22 +6,30 @@ import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import { parseAudioBuffer } from './parsers/audio.js';
 import { parseGlbBuffer, parseGltfBuffer } from './parsers/glb.js';
 import { analyzeHtmlEntry, detectEngines } from './parsers/html.js';
-import { analyzeTextureBuffer, isNonGpuWebIcon } from './parsers/texture.js';
+import {
+  analyzeTextureBuffer,
+  calcUncompressedVramBytes,
+  isNonGpuWebIcon,
+} from './parsers/texture.js';
 import type {
   AssetCategory,
   AssetEntry,
+  BrotliSource,
   EngineDetection,
   GlxrayConfig,
   HtmlFinding,
   RemoteAssetKind,
   RemoteAssetRef,
   TextureInfo,
+  UnparsedAsset,
 } from './types.js';
 
 const gzipAsync = promisify(gzip);
 const brotliAsync = promisify(brotliCompress);
 
 const DEFAULT_IGNORED_DIRS = new Set(['node_modules', '.git', '.svn', '.hg']);
+const MAX_CONCURRENCY = 8;
+const MAX_INFLIGHT_BYTES = 64 * 1024 * 1024; // 64 MB memory cap for concurrent file buffers
 
 const ALREADY_COMPRESSED_EXTS = new Set([
   '.png',
@@ -108,7 +116,6 @@ function collectRemoteAssetUrls(
   sourceRelPath: string,
   map: Map<string, { kind: RemoteAssetKind; refs: Set<string> }>,
 ): void {
-  // Bound scanning on massive single-file bundles to stay well under 2s total
   const slice = text.length > 4_000_000 ? text.slice(0, 4_000_000) : text;
   for (const match of slice.matchAll(REMOTE_ASSET_URL_RE)) {
     const url = match[1];
@@ -154,28 +161,67 @@ interface RawFileGroup {
   logicalRelPath: string;
   primaryAbsPath: string;
   primaryEncoding: 'raw' | 'br' | 'gz';
+  estimatedBytes: number;
   brAbsPath?: string;
   gzAbsPath?: string;
 }
 
-async function mapWithConcurrency<T, R>(
+/**
+ * Concurrency pool bounded by BOTH worker count and in-flight buffer bytes,
+ * preventing memory spikes on large multi-hundred-MB WebGL builds.
+ */
+async function mapWithByteBudget<T, R>(
   items: T[],
-  limit: number,
+  getBytes: (item: T) => number,
+  maxWorkers: number,
+  maxInFlightBytes: number,
   fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
-  let cursor = 0;
+  let nextIdx = 0;
+  let activeCount = 0;
+  let inFlightBytes = 0;
 
-  async function worker(): Promise<void> {
-    while (cursor < items.length) {
-      const idx = cursor++;
-      results[idx] = await fn(items[idx]!);
-    }
-  }
+  return new Promise<R[]>((resolveAll, rejectAll) => {
+    let settled = false;
 
-  const workerCount = Math.min(limit, Math.max(1, items.length));
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return results;
+    const launch = () => {
+      if (settled) return;
+      if (nextIdx >= items.length && activeCount === 0) {
+        settled = true;
+        resolveAll(results);
+        return;
+      }
+
+      while (nextIdx < items.length && activeCount < maxWorkers) {
+        const item = items[nextIdx]!;
+        const cost = Math.max(1, getBytes(item));
+        // Always allow at least 1 task even if a single file exceeds maxInFlightBytes
+        if (activeCount > 0 && inFlightBytes + cost > maxInFlightBytes) {
+          break;
+        }
+        const idx = nextIdx++;
+        activeCount++;
+        inFlightBytes += cost;
+
+        fn(item)
+          .then((res) => {
+            results[idx] = res;
+            activeCount--;
+            inFlightBytes -= cost;
+            launch();
+          })
+          .catch((err) => {
+            if (!settled) {
+              settled = true;
+              rejectAll(err);
+            }
+          });
+      }
+    };
+
+    launch();
+  });
 }
 
 export interface RawScanOutput {
@@ -183,6 +229,7 @@ export interface RawScanOutput {
   textures: TextureInfo[];
   htmlFindings: HtmlFinding[];
   remoteAssets: RemoteAssetRef[];
+  unparsedAssets: UnparsedAsset[];
   engines: EngineDetection;
   ignoredSourceMaps: number;
 }
@@ -220,7 +267,6 @@ export async function scanBuildDirectory(
       continue;
     }
 
-    // Group companion pre-compressed .br / .gz files under their logical asset path
     let logicalRelPath = relPath;
     let encoding: 'raw' | 'br' | 'gz' = 'raw';
     if (relPath.endsWith('.br') && relPath.length > 3) {
@@ -237,6 +283,7 @@ export async function scanBuildDirectory(
         logicalRelPath,
         primaryAbsPath: absPath,
         primaryEncoding: encoding,
+        estimatedBytes: 0,
       };
       groups.set(logicalRelPath, group);
     }
@@ -255,124 +302,160 @@ export async function scanBuildDirectory(
     }
   }
 
+  const fileList = Array.from(groups.values());
+  // Lightweight stat pass so byte-budgeted worker pool knows file sizes upfront
+  await Promise.all(
+    fileList.map(async (g) => {
+      g.estimatedBytes = (await stat(g.primaryAbsPath)).size;
+    }),
+  );
+
   const htmlTexts: { path: string; text: string }[] = [];
   const jsSamples: string[] = [];
   const remoteUrlMap = new Map<string, { kind: RemoteAssetKind; refs: Set<string> }>();
   const domImageRefs = new Set<string>();
+  const unparsedAssets: UnparsedAsset[] = [];
 
-  const fileList = Array.from(groups.values());
-  const assets = await mapWithConcurrency(fileList, 8, async (group): Promise<AssetEntry> => {
-    const ext = extname(group.logicalRelPath).toLowerCase();
-    const category = classifyExtension(ext);
-    const primaryBuf = await readFile(group.primaryAbsPath);
-    const sha256 = createHash('sha256').update(primaryBuf).digest('hex');
+  const assets = await mapWithByteBudget(
+    fileList,
+    (g) => g.estimatedBytes,
+    MAX_CONCURRENCY,
+    MAX_INFLIGHT_BYTES,
+    async (group): Promise<AssetEntry> => {
+      const ext = extname(group.logicalRelPath).toLowerCase();
+      const category = classifyExtension(ext);
+      const primaryBuf = await readFile(group.primaryAbsPath);
+      const sha256 = createHash('sha256').update(primaryBuf).digest('hex');
 
-    const hasPrecompressedBr = Boolean(group.brAbsPath);
-    const hasPrecompressedGz = Boolean(group.gzAbsPath);
+      const hasPrecompressedBr = Boolean(group.brAbsPath);
+      const hasPrecompressedGz = Boolean(group.gzAbsPath);
 
-    let diskBytes = primaryBuf.byteLength;
-    let brotliBytes: number;
-    let gzipBytes: number;
+      let diskBytes = primaryBuf.byteLength;
+      let brotliBytes: number;
+      let gzipBytes: number;
+      let brotliSource: BrotliSource = 'measured';
 
-    if (group.primaryEncoding === 'br') {
-      // Only a pre-compressed .br file exists (common in Unity WebGL production builds)
-      brotliBytes = primaryBuf.byteLength;
-      gzipBytes = group.gzAbsPath
-        ? (await stat(group.gzAbsPath)).size
-        : Math.round(primaryBuf.byteLength * 1.15);
-      diskBytes = primaryBuf.byteLength;
-    } else if (group.primaryEncoding === 'gz') {
-      gzipBytes = primaryBuf.byteLength;
-      brotliBytes = group.brAbsPath
-        ? (await stat(group.brAbsPath)).size
-        : Math.round(primaryBuf.byteLength * 0.88);
-      diskBytes = primaryBuf.byteLength;
-    } else {
-      if (group.brAbsPath) {
-        brotliBytes = (await stat(group.brAbsPath)).size;
-      } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+      if (group.primaryEncoding === 'br') {
         brotliBytes = primaryBuf.byteLength;
-      } else {
-        const compressed = await brotliAsync(primaryBuf, {
-          params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
-        });
-        brotliBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
-      }
-
-      if (group.gzAbsPath) {
-        gzipBytes = (await stat(group.gzAbsPath)).size;
-      } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+        brotliSource = 'precompressed';
+        gzipBytes = group.gzAbsPath
+          ? (await stat(group.gzAbsPath)).size
+          : Math.round(primaryBuf.byteLength * 1.15);
+        diskBytes = primaryBuf.byteLength;
+      } else if (group.primaryEncoding === 'gz') {
         gzipBytes = primaryBuf.byteLength;
+        if (group.brAbsPath) {
+          brotliBytes = (await stat(group.brAbsPath)).size;
+          brotliSource = 'precompressed';
+        } else {
+          brotliBytes = Math.round(primaryBuf.byteLength * 0.88);
+          brotliSource = 'estimated-from-gzip';
+        }
+        diskBytes = primaryBuf.byteLength;
       } else {
-        const compressed = await gzipAsync(primaryBuf, { level: 6 });
-        gzipBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
+        if (group.brAbsPath) {
+          brotliBytes = (await stat(group.brAbsPath)).size;
+          brotliSource = 'precompressed';
+        } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+          brotliBytes = primaryBuf.byteLength;
+          brotliSource = 'measured';
+        } else {
+          const compressed = await brotliAsync(primaryBuf, {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
+          });
+          brotliBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
+          brotliSource = 'measured';
+        }
+
+        if (group.gzAbsPath) {
+          gzipBytes = (await stat(group.gzAbsPath)).size;
+        } else if (ALREADY_COMPRESSED_EXTS.has(ext) || primaryBuf.byteLength === 0) {
+          gzipBytes = primaryBuf.byteLength;
+        } else {
+          const compressed = await gzipAsync(primaryBuf, { level: 6 });
+          gzipBytes = Math.min(primaryBuf.byteLength, compressed.byteLength);
+        }
       }
-    }
 
-    const entry: AssetEntry = {
-      path: group.logicalRelPath,
-      category,
-      diskBytes,
-      gzipBytes,
-      brotliBytes,
-      hasPrecompressedBr,
-      hasPrecompressedGz,
-      sha256,
-      estVramBytes: 0,
-    };
+      const entry: AssetEntry = {
+        path: group.logicalRelPath,
+        category,
+        diskBytes,
+        gzipBytes,
+        brotliBytes,
+        brotliSource,
+        hasPrecompressedBr,
+        hasPrecompressedGz,
+        sha256,
+        estVramBytes: 0,
+      };
 
-    if (group.primaryEncoding === 'raw') {
-      if (category === 'texture') {
-        const excluded = isNonGpuWebIcon(group.logicalRelPath, config?.excludeFromVram);
-        const tex = analyzeTextureBuffer({
-          buf: primaryBuf,
-          name: group.logicalRelPath.split('/').pop() ?? group.logicalRelPath,
-          sourcePath: group.logicalRelPath,
-          ext,
-        });
-        if (tex) {
-          tex.sha256 = sha256;
-          entry.texture = tex;
-          if (excluded) {
-            entry.excludedFromVram = true;
-            entry.estVramBytes = 0;
+      if (group.primaryEncoding === 'raw') {
+        if (category === 'texture') {
+          const excluded = isNonGpuWebIcon(group.logicalRelPath, config?.excludeFromVram);
+          const tex = analyzeTextureBuffer({
+            buf: primaryBuf,
+            name: group.logicalRelPath.split('/').pop() ?? group.logicalRelPath,
+            sourcePath: group.logicalRelPath,
+            ext,
+            withMipmaps: config?.mipmaps !== false,
+          });
+          if (tex) {
+            tex.sha256 = sha256;
+            entry.texture = tex;
+            if (excluded) {
+              entry.excludedFromVram = true;
+              entry.estVramBytes = 0;
+            } else {
+              entry.estVramBytes = tex.estVramBytes;
+            }
           } else {
-            entry.estVramBytes = tex.estVramBytes;
+            unparsedAssets.push({
+              path: group.logicalRelPath,
+              category,
+              reason: `Failed to parse ${ext || 'image'} header; VRAM excluded from totals`,
+            });
           }
+        } else if (category === 'glb') {
+          const glb =
+            ext === '.glb'
+              ? parseGlbBuffer(primaryBuf, group.logicalRelPath)
+              : parseGltfBuffer(primaryBuf, group.logicalRelPath);
+          if (glb) {
+            entry.glb = glb;
+            entry.estVramBytes = glb.totalVramBytes;
+          } else {
+            unparsedAssets.push({
+              path: group.logicalRelPath,
+              category,
+              reason: `Invalid or truncated ${ext} container; geometry & embedded texture VRAM excluded`,
+            });
+          }
+        } else if (category === 'audio') {
+          entry.audio = parseAudioBuffer(primaryBuf, ext);
+        } else if (category === 'html') {
+          const text = primaryBuf.toString('utf8');
+          htmlTexts.push({ path: group.logicalRelPath, text });
+          extractDomImageRefs(text, false, domImageRefs);
+          collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+        } else if (category === 'css') {
+          const text = primaryBuf.toString('utf8');
+          extractDomImageRefs(text, true, domImageRefs);
+          collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+        } else if (category === 'js') {
+          const text = primaryBuf.toString('utf8');
+          if (jsSamples.length < 8) {
+            jsSamples.push(text.slice(0, 65536));
+          }
+          collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+        } else if (ext === '.json' && primaryBuf.byteLength <= 2 * 1024 * 1024) {
+          collectRemoteAssetUrls(primaryBuf.toString('utf8'), group.logicalRelPath, remoteUrlMap);
         }
-      } else if (category === 'glb') {
-        const glb =
-          ext === '.glb'
-            ? parseGlbBuffer(primaryBuf, group.logicalRelPath)
-            : parseGltfBuffer(primaryBuf, group.logicalRelPath);
-        if (glb) {
-          entry.glb = glb;
-          entry.estVramBytes = glb.totalVramBytes;
-        }
-      } else if (category === 'audio') {
-        entry.audio = parseAudioBuffer(primaryBuf, ext);
-      } else if (category === 'html') {
-        const text = primaryBuf.toString('utf8');
-        htmlTexts.push({ path: group.logicalRelPath, text });
-        extractDomImageRefs(text, false, domImageRefs);
-        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
-      } else if (category === 'css') {
-        const text = primaryBuf.toString('utf8');
-        extractDomImageRefs(text, true, domImageRefs);
-        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
-      } else if (category === 'js') {
-        const text = primaryBuf.toString('utf8');
-        if (jsSamples.length < 8) {
-          jsSamples.push(text.slice(0, 65536));
-        }
-        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
-      } else if (ext === '.json' && primaryBuf.byteLength <= 2 * 1024 * 1024) {
-        collectRemoteAssetUrls(primaryBuf.toString('utf8'), group.logicalRelPath, remoteUrlMap);
       }
-    }
 
-    return entry;
-  });
+      return entry;
+    },
+  );
 
   // Associate external glTF image material slots with standalone textures (no double counting)
   const assetByPath = new Map(assets.map((a) => [a.path, a]));
@@ -390,8 +473,8 @@ export async function scanBuildDirectory(
     }
   }
 
-  // Mark standalone images directly referenced by HTML <img> or CSS url() as dom-image
-  // (unless already claimed by a glTF material slot)
+  // Mark standalone images directly referenced by HTML <img> or CSS url() as dom-image:
+  // track decoded bitmap RAM separately (no mipmaps) and exclude from WebGL GPU VRAM!
   if (domImageRefs.size > 0) {
     for (const asset of assets) {
       if (!asset.texture || asset.texture.slot !== 'standalone') continue;
@@ -400,13 +483,44 @@ export async function scanBuildDirectory(
       for (const ref of domImageRefs) {
         if (lowerPath === ref || lowerPath.endsWith(`/${ref}`) || baseName === ref) {
           asset.texture.slot = 'dom-image';
+          const decoded = calcUncompressedVramBytes(
+            asset.texture.width,
+            asset.texture.height,
+            4,
+            false,
+          );
+          asset.texture.mipLevels = 1;
+          asset.texture.estVramBytes = decoded.bytes;
+          asset.texture.vramFormula = 'DOM RGBA8 decoded bitmap (no mipmaps; excluded from WebGL VRAM)';
+          asset.domImageMemoryBytes = decoded.bytes;
+          asset.estVramBytes = 0;
           break;
         }
       }
     }
   }
 
-  // Collect all GPU-relevant textures (standalone non-excluded + GLB embedded)
+  const engines = detectEngines(assets, jsSamples.join('\n'));
+
+  // 2D-only engines (PixiJS / Phaser) do not generate mipmaps by default
+  if (engines.is2dOnly && config?.mipmaps === undefined) {
+    for (const asset of assets) {
+      if (
+        asset.texture &&
+        asset.texture.compression === 'uncompressed' &&
+        asset.texture.slot !== 'dom-image' &&
+        !asset.excludedFromVram
+      ) {
+        const base = calcUncompressedVramBytes(asset.texture.width, asset.texture.height, 4, false);
+        asset.texture.mipLevels = 1;
+        asset.texture.estVramBytes = base.bytes;
+        asset.texture.vramFormula = 'RGBA8 2D sprite (32 bpp, no mipmaps)';
+        asset.estVramBytes = base.bytes;
+      }
+    }
+  }
+
+  // Collect all analyzed textures (non-excluded standalone + GLB embedded)
   const textures: TextureInfo[] = [];
   for (const asset of assets) {
     if (asset.texture && !asset.excludedFromVram) {
@@ -441,8 +555,6 @@ export async function scanBuildDirectory(
     analyzeHtmlEntry(h.path, h.text, largeWasmPaths),
   );
 
-  const engines = detectEngines(assets, jsSamples.join('\n'));
-
   assets.sort((a, b) => b.brotliBytes - a.brotliBytes);
   textures.sort((a, b) => b.estVramBytes - a.estVramBytes);
 
@@ -451,6 +563,7 @@ export async function scanBuildDirectory(
     textures,
     htmlFindings,
     remoteAssets,
+    unparsedAssets,
     engines,
     ignoredSourceMaps,
   };

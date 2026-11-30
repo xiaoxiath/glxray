@@ -10,6 +10,7 @@ import {
   renderMarkdownReport,
   renderTerminalReport,
 } from '../src/index.js';
+import { shellQuote } from '../src/rules/prescriptions.js';
 import { parseAudioBuffer } from '../src/parsers/audio.js';
 import { parseGlbBuffer } from '../src/parsers/glb.js';
 import {
@@ -324,7 +325,8 @@ describe('End-to-end directory scan, budgets, diff & reporters', () => {
       await writeFile(join(dir, 'favicon.png'), makeFakePng(512, 512));
 
       // 3. GLB with 4x 4096x4096 embedded PNGs (> 340 MB VRAM -> breaks 256 MB mobile-ios!)
-      const texA = makeFakePng(4096, 4096, 6, 400);
+      // Opaque baseColor (colorType=2) -> ETC1S; normal/rough/ao -> UASTC (tests dual --slots!)
+      const texA = makeFakePng(4096, 4096, 2, 400);
       const texB = makeFakePng(4096, 4096, 2, 410);
       const texC = makeFakePng(4096, 4096, 2, 420);
       const texD = makeFakePng(4096, 4096, 2, 430);
@@ -373,20 +375,27 @@ describe('End-to-end directory scan, budgets, diff & reporters', () => {
       expect(report.exitCode).toBe(1);
       expect(report.totals.estVramBytes).toBeGreaterThan(340 * 1024 * 1024);
 
-      // Check prescriptions cover VRAM bomb + WAV + blocking script
+      // Check merged per-GLB optimization pipeline + WAV + blocking script
       const rules = new Set(report.prescriptions.map((p) => p.rule));
-      expect(rules.has('VRAM_BOMB_RESIZE_AND_KTX2')).toBe(true);
+      expect(rules.has('GLB_OPTIMIZE_PIPELINE')).toBe(true);
       expect(rules.has('AUDIO_UNCOMPRESSED_WAV')).toBe(true);
       expect(rules.has('HTML_CRITICAL_PATH_BLOCKING')).toBe(true);
 
-      // Normal texture prescription should recommend UASTC
-      const normalRx = report.prescriptions.find((p) => p.target.includes('normal.png'));
-      expect(normalRx?.command).toContain('uastc');
+      // Single merged GLB command chain uses --slots for both UASTC and ETC1S without clobbering out.glb
+      const glbPrescriptions = report.prescriptions.filter((p) => p.target === 'models/hero.glb');
+      expect(glbPrescriptions).toHaveLength(1);
+      expect(glbPrescriptions[0]!.command).toContain('resize');
+      expect(glbPrescriptions[0]!.command).toContain('uastc');
+      expect(glbPrescriptions[0]!.command).toContain('etc1s');
+      expect(glbPrescriptions[0]!.command).toContain("--slots '{");
+      expect(glbPrescriptions[0]!.command).toContain('models/hero.opt.glb');
 
-      // Compact JSON for AI Agents stays concise
+      // Compact JSON for AI Agents stays concise and includes detail + prerequisites
       const compactJson = renderCompactJson(report, 6);
-      expect(compactJson.length).toBeLessThan(4000);
-      expect(JSON.parse(compactJson).exitCode).toBe(1);
+      expect(compactJson.length).toBeLessThan(5000);
+      const parsedCompact = JSON.parse(compactJson);
+      expect(parsedCompact.exitCode).toBe(1);
+      expect(parsedCompact.prescriptions[0].detail).toBeTruthy();
 
       // Offline HTML report is self-contained with zero CDN script/link tags
       const html = renderHtmlReport(report);
@@ -520,6 +529,117 @@ describe('End-to-end directory scan, budgets, diff & reporters', () => {
       expect(report.remoteAssets).toHaveLength(0);
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts GLB morph targets & GPU instancing, rejects truncated GLBs into unparsedAssets, and prevents HTML/shell injection', async () => {
+    // 1. Morph target geometry VRAM: 3 vertices * VEC3 FLOAT (36 B) + 1 morph target (36 B) = 72 B
+    const payload = Buffer.alloc(72);
+    const morphGlb = makeGlb(
+      {
+        asset: { version: '2.0' },
+        buffers: [{ byteLength: 72 }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 36 },
+          { buffer: 0, byteOffset: 36, byteLength: 36 },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+          { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+        ],
+        meshes: [
+          {
+            primitives: [
+              {
+                attributes: { POSITION: 0 },
+                targets: [{ POSITION: 1 }],
+              },
+            ],
+          },
+        ],
+      },
+      payload,
+    );
+    const parsedMorph = parseGlbBuffer(morphGlb, 'face.glb');
+    expect(parsedMorph).not.toBeNull();
+    expect(parsedMorph!.morphTargetCount).toBe(1);
+    expect(parsedMorph!.geometryVramBytes).toBe(72);
+
+    // 2. Truncated GLB must return null instead of partial silent output
+    const truncated = morphGlb.subarray(0, morphGlb.byteLength - 12);
+    expect(parseGlbBuffer(truncated, 'broken.glb')).toBeNull();
+
+    // 3. POSIX shellQuote must block $() and backtick expansion
+    const malicious = '$(touch /tmp/pwned)`id`\'quoted\'.glb';
+    const quoted = shellQuote(malicious);
+    expect(quoted.startsWith("'")).toBe(true);
+    expect(quoted.endsWith("'")).toBe(true);
+    expect(quoted).not.toContain('"');
+
+    // 4. End-to-end: truncated GLB reported in unparsedAssets, XSS escaped in HTML title,
+    //    regression gate without --compare fails explicitly, scenes isolate lazy levels, and Pixi 2D skips mipmaps
+    const dir = await mkdtemp(join(tmpdir(), 'glxray-v02-'));
+    try {
+      await mkdir(join(dir, 'boot'), { recursive: true });
+      await mkdir(join(dir, 'level2'), { recursive: true });
+
+      await writeFile(join(dir, 'index.html'), '<!doctype html><img src="/boot/banner.png" /><script type="module" src="/boot/app.js"></script>');
+      await writeFile(join(dir, 'boot/app.js'), 'import * as PIXI from "pixi.js"; console.log(PIXI.Application);');
+      await writeFile(join(dir, 'boot/banner.png'), makeFakePng(2048, 1024, 6, 64)); // DOM image -> excluded from WebGL VRAM
+      await writeFile(join(dir, 'boot/sprite.png'), makeFakePng(1024, 1024, 6, 64)); // 2D Pixi sprite -> 4.0 MB exact (no mips)
+      await writeFile(join(dir, 'level2/huge.png'), makeFakePng(4096, 4096, 6, 64)); // Lazy level 2 (64 MB non-mip)
+      await writeFile(join(dir, 'level2/broken.glb'), truncated);
+
+      const report = await analyzeDirectory({
+        targetDir: dir,
+        preset: 'mobile-ios',
+        sourceRoot: 'public',
+        config: {
+          entryScene: 'boot',
+          scenes: {
+            boot: ['index.html', 'boot/**'],
+            level2: ['level2/**'],
+          },
+          maxVramRegressionBytes: 0,
+        },
+      });
+
+      // Unparsed truncated GLB is surfaced explicitly
+      expect(report.unparsedAssets).toHaveLength(1);
+      expect(report.unparsedAssets[0]!.path).toBe('level2/broken.glb');
+
+      // DOM image excluded from WebGL VRAM and tracked separately
+      expect(report.totals.estDomImageMemoryBytes).toBe(2048 * 1024 * 4);
+      // With a .glb present, hybrid 3D mipmaps apply; scenes still isolate boot from level2
+      const bootScene = report.scenes?.find((s) => s.name === 'boot');
+      const level2Scene = report.scenes?.find((s) => s.name === 'level2');
+      expect(bootScene!.estVramBytes).toBeLessThan(6 * 1024 * 1024);
+      expect(level2Scene!.estVramBytes).toBeGreaterThan(80 * 1024 * 1024);
+      expect(report.budgetScope).toBe('scene:boot');
+
+      // Missing --compare baseline with regression budget MUST fail (never silent exit 0!)
+      expect(report.exitCode).toBe(1);
+      expect(report.budgets.some((b) => b.metric === 'compareBaselineMissing' && b.status === 'fail')).toBe(true);
+
+      // HTML title escapes XSS payloads cleanly
+      const xssReport = { ...report, targetDir: '</title><script>alert(1)</script>' };
+      const html = renderHtmlReport(xssReport);
+      expect(html).not.toContain('</title><script>alert(1)</script>');
+      expect(html).toContain('&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    // 5. Pure 2D PixiJS build (no 3D engine / no GLB) disables 3D mipmaps by default
+    const dir2d = await mkdtemp(join(tmpdir(), 'glxray-pixi-2d-'));
+    try {
+      await writeFile(join(dir2d, 'app.js'), 'import * as PIXI from "pixi.js"; console.log(PIXI.Application);');
+      await writeFile(join(dir2d, 'sprite.png'), makeFakePng(1024, 1024, 6, 64));
+      const r2d = await analyzeDirectory({ targetDir: dir2d, preset: 'mobile-ios' });
+      expect(r2d.engines.is2dOnly).toBe(true);
+      expect(r2d.totals.estTextureVramBytes).toBe(1024 * 1024 * 4); // exact 4 MiB, no mipmaps!
+    } finally {
+      await rm(dir2d, { recursive: true, force: true });
     }
   });
 });
