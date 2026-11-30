@@ -245,7 +245,7 @@ export function renderHtmlReport(report: ScanReport): string {
     <div class="panel-head">
       <h2 class="panel-title" id="treemap-title">Asset Treemap</h2>
       <div class="tabs" role="tablist">
-        <button class="tab active" data-mode="vram">Est. GPU VRAM</button>
+        <button class="tab active" data-mode="vram">Static Asset VRAM</button>
         <button class="tab" data-mode="transfer">Transfer (Brotli)</button>
         <button class="tab" data-mode="disk">Disk Size</button>
       </div>
@@ -322,9 +322,9 @@ document.getElementById('cards').innerHTML = [
     status: tBudget ? tBudget.status : null
   },
   {
-    label: 'Est. GPU VRAM (Peak)',
+    label: 'Est. Static Asset VRAM',
     val: fmtBytes(DATA.totals.estVramBytes),
-    sub: 'tex ' + fmtBytes(DATA.totals.estTextureVramBytes) + ' + geo ' + fmtBytes(DATA.totals.estGeometryVramBytes) + (vBudget && vBudget.failLimit ? ' · limit ' + fmtBytes(vBudget.failLimit) : ''),
+    sub: 'tex ' + fmtBytes(DATA.totals.estTextureVramBytes) + ' + geo ' + fmtBytes(DATA.totals.estGeometryVramBytes) + ' (excl. RenderTargets)' + (vBudget && vBudget.failLimit ? ' · limit ' + fmtBytes(vBudget.failLimit) : ''),
     status: vBudget ? vBudget.status : null
   },
   {
@@ -402,7 +402,7 @@ function renderTreemap() {
   const H = box.clientHeight;
   const mapped = DATA.items.map(it => ({ ...it, val: it[currentMode] || 0 })).filter(it => it.val > 0);
   const totalVal = mapped.reduce((s, d) => s + d.val, 0);
-  const titleMap = { vram: 'Est. GPU VRAM Treemap', transfer: 'Brotli Transfer Treemap', disk: 'Disk Size Treemap' };
+  const titleMap = { vram: 'Est. Static Asset VRAM Treemap (Textures + Geometry)', transfer: 'Brotli Transfer Treemap', disk: 'Disk Size Treemap' };
   document.getElementById('treemap-title').textContent = titleMap[currentMode] + ' (' + fmtBytes(totalVal) + ')';
 
   svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
@@ -441,7 +441,7 @@ function renderTreemap() {
       tooltip.innerHTML =
         '<div style="font-weight:700;margin-bottom:4px;word-break:break-all">' + esc(r.path) + '</div>' +
         '<div>Disk: ' + fmtBytes(r.disk) + ' · Transfer(br): ' + fmtBytes(r.transfer) + '</div>' +
-        '<div style="color:#fb7185;font-weight:700">Est. VRAM: ' + fmtBytes(r.vram) + '</div>' +
+        '<div style="color:#fb7185;font-weight:700">Static VRAM: ' + fmtBytes(r.vram) + '</div>' +
         '<div style="color:#94a3b8;margin-top:4px">' + esc(r.meta) + '</div>';
     });
     el.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });

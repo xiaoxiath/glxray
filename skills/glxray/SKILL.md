@@ -32,5 +32,5 @@ Available `--preset` targets:
 
 ## Metric Caveats (Be Transparent)
 
-- `estVramBytes` is a static **worst-case peak** assuming all non-icon textures in `dist/` are resident concurrently (RGBA8 + full mipmaps for PNG/JPG/WebP; block-accurate mip sum for KTX2).
+- `estVramBytes` is a **static texture & geometry VRAM estimate** (RGBA8 + full mipmaps for PNG/JPG/WebP; block-accurate mip sum for KTX2) assuming non-icon textures in `dist/` are loaded together. It does **not** measure live device runtime peak VRAM (excludes dynamic RenderTargets, MSAA/post-processing FBOs, shadow maps, and runtime allocations).
 - `estTransferBaselineMs` is a **pure network transfer baseline** and excludes JS/Wasm instantiation and GPU shader compilation.

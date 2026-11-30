@@ -53,7 +53,7 @@ outputs:
   brotli-bytes:
     description: 'Total Brotli transfer bytes'
   vram-bytes:
-    description: 'Estimated worst-case peak GPU VRAM bytes'
+    description: 'Static texture & geometry VRAM estimate in bytes (excludes runtime RenderTargets/FBOs)'
   transfer-baseline-ms:
     description: 'Pure network transfer baseline in ms (excludes JS/Wasm parse & shader compile)'
 

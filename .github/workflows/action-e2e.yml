@@ -74,4 +74,4 @@ jobs:
           echo "vram-bytes=${{ steps.glxray.outputs.vram-bytes }}"
           test "${{ steps.glxray.outputs.status }}" = "warn"
           test -s /tmp/pr-glxray-report.html
-          grep -q "Est. GPU VRAM" /tmp/pr-glxray-report.html
+          grep -q "Static Asset VRAM" /tmp/pr-glxray-report.html

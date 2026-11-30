@@ -143,7 +143,7 @@ export async function analyzeDirectory(options: ScanOptions): Promise<ScanReport
 
   const caveats: string[] = [
     `Transfer time is a pure network baseline at ${network.label}; excludes JS/Wasm parse & instantiation, HTTP/2 concurrency variance, and GPU shader compilation.`,
-    'Est. GPU VRAM assumes all non-icon textures in this build are resident simultaneously (worst-case peak) with RGBA8 + mipmaps for uncompressed formats.',
+    'Est. Static Asset VRAM estimates decoded texture + geometry buffers only (RGBA8 + mipmaps for uncompressed images; block-accurate mip sum for KTX2) assuming all non-icon textures are loaded together — it does NOT measure live device peak VRAM (excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and dynamic allocations).',
   ];
 
   if (raw.engines.opaqueContainers.length > 0) {

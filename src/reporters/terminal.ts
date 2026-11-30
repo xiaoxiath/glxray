@@ -66,10 +66,10 @@ export function renderTerminalReport(report: ScanReport, top = 8): string {
     )}`,
   );
   lines.push(
-    `  ${padEnd('Est. GPU VRAM', 20)} ${pc.bold(padEnd(formatBytes(totals.estVramBytes), 12))} ${
+    `  ${padEnd('Static Asset VRAM', 20)} ${pc.bold(padEnd(formatBytes(totals.estVramBytes), 12))} ${
       vramBudget ? statusBadge(vramBudget.status) : ''
     }  ${pc.dim(
-      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)}`,
+      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)} (excl. RenderTargets)`,
     )}`,
   );
 

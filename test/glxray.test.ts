@@ -392,7 +392,7 @@ describe('End-to-end directory scan, budgets, diff & reporters', () => {
       const html = renderHtmlReport(report);
       expect(html).toContain('<!DOCTYPE html>');
       expect(html).not.toMatch(/<script[^>]+src=/i);
-      expect(html).toContain('Est. GPU VRAM');
+      expect(html).toContain('Static Asset VRAM');
 
       // Terminal & Markdown render cleanly
       expect(renderTerminalReport(report)).toContain('THREE LEDGERS');

@@ -71,13 +71,13 @@ export function evaluateBudgets(
     budgets.push(
       checkLimit(
         'estVram',
-        'Est. GPU VRAM (Peak)',
+        'Est. Static Asset VRAM',
         totals.estVramBytes,
         'bytes',
         t.vramWarnBytes,
         t.vramFailBytes,
         totals.estVramBytes > (t.vramFailBytes ?? Infinity)
-          ? 'Exceeds mobile GPU VRAM safety ceiling (OOM crash risk)'
+          ? 'Static texture/geometry VRAM exceeds mobile safety budget (excludes runtime RenderTargets/FBOs)'
           : undefined,
       ),
     );

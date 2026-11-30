@@ -40,7 +40,7 @@ export function renderMarkdownReport(report: ScanReport, top = 8): string {
     `| **Brotli Transfer** | ${formatBytes(totals.brotliBytes)} | ${diff ? formatDeltaBytes(diff.brotliDeltaBytes) : '—'} | ${transferBudget?.failLimit ? formatBytes(transferBudget.failLimit) : '—'} | ${transferBudget ? statusEmoji(transferBudget.status) : '—'} |`,
   );
   lines.push(
-    `| **Est. GPU VRAM (Peak)** | **${formatBytes(totals.estVramBytes)}** | ${diff ? `**${formatDeltaBytes(diff.vramDeltaBytes)}**` : '—'} | ${vramBudget?.failLimit ? formatBytes(vramBudget.failLimit) : '—'} | ${vramBudget ? statusEmoji(vramBudget.status) : '—'} |`,
+    `| **Est. Static Asset VRAM**\\*\\* | **${formatBytes(totals.estVramBytes)}** | ${diff ? `**${formatDeltaBytes(diff.vramDeltaBytes)}**` : '—'} | ${vramBudget?.failLimit ? formatBytes(vramBudget.failLimit) : '—'} | ${vramBudget ? statusEmoji(vramBudget.status) : '—'} |`,
   );
   lines.push(
     `| **Est. Transfer Baseline**\\* | ${formatMs(totals.estTransferBaselineMs)} | ${diff ? formatDeltaMs(diff.transferMsDelta) : '—'} | — | — |`,
@@ -99,7 +99,7 @@ export function renderMarkdownReport(report: ScanReport, top = 8): string {
 
   lines.push('');
   lines.push(
-    `<sub>* Pure network transfer baseline at ${report.network.label}; excludes JS/Wasm parsing and GPU shader compilation. Est. GPU VRAM assumes all non-icon textures resident concurrently (worst-case). Audited by <a href="https://www.npmjs.com/package/glxray">glxray</a> v${report.toolVersion}.</sub>`,
+    `<sub>* Pure network transfer baseline at ${report.network.label}; excludes JS/Wasm parsing and GPU shader compilation. ** Static texture & geometry VRAM estimate only (excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and live device peak). Audited by <a href="https://www.npmjs.com/package/glxray">glxray</a> v${report.toolVersion}.</sub>`,
   );
 
   return lines.join('\n');

@@ -286,12 +286,12 @@ function evaluateBudgets(totals, presetName, config, diff) {
     budgets.push(
       checkLimit(
         "estVram",
-        "Est. GPU VRAM (Peak)",
+        "Est. Static Asset VRAM",
         totals.estVramBytes,
         "bytes",
         t.vramWarnBytes,
         t.vramFailBytes,
-        totals.estVramBytes > (t.vramFailBytes ?? Infinity) ? "Exceeds mobile GPU VRAM safety ceiling (OOM crash risk)" : void 0
+        totals.estVramBytes > (t.vramFailBytes ?? Infinity) ? "Static texture/geometry VRAM exceeds mobile safety budget (excludes runtime RenderTargets/FBOs)" : void 0
       )
     );
   }
@@ -3256,8 +3256,8 @@ function renderTerminalReport(report, top = 8) {
     )}`
   );
   lines.push(
-    `  ${padEnd("Est. GPU VRAM", 20)} ${import_picocolors.default.bold(padEnd(formatBytes(totals.estVramBytes), 12))} ${vramBudget ? statusBadge(vramBudget.status) : ""}  ${import_picocolors.default.dim(
-      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)}`
+    `  ${padEnd("Static Asset VRAM", 20)} ${import_picocolors.default.bold(padEnd(formatBytes(totals.estVramBytes), 12))} ${vramBudget ? statusBadge(vramBudget.status) : ""}  ${import_picocolors.default.dim(
+      `textures ${formatBytes(totals.estTextureVramBytes)} + geo ${formatBytes(totals.estGeometryVramBytes)} (excl. RenderTargets)`
     )}`
   );
   const extraBudgets = report.budgets.filter(
@@ -3392,7 +3392,7 @@ function renderMarkdownReport(report, top = 8) {
     `| **Brotli Transfer** | ${formatBytes(totals.brotliBytes)} | ${diff ? formatDeltaBytes(diff.brotliDeltaBytes) : "\u2014"} | ${transferBudget?.failLimit ? formatBytes(transferBudget.failLimit) : "\u2014"} | ${transferBudget ? statusEmoji(transferBudget.status) : "\u2014"} |`
   );
   lines.push(
-    `| **Est. GPU VRAM (Peak)** | **${formatBytes(totals.estVramBytes)}** | ${diff ? `**${formatDeltaBytes(diff.vramDeltaBytes)}**` : "\u2014"} | ${vramBudget?.failLimit ? formatBytes(vramBudget.failLimit) : "\u2014"} | ${vramBudget ? statusEmoji(vramBudget.status) : "\u2014"} |`
+    `| **Est. Static Asset VRAM**\\*\\* | **${formatBytes(totals.estVramBytes)}** | ${diff ? `**${formatDeltaBytes(diff.vramDeltaBytes)}**` : "\u2014"} | ${vramBudget?.failLimit ? formatBytes(vramBudget.failLimit) : "\u2014"} | ${vramBudget ? statusEmoji(vramBudget.status) : "\u2014"} |`
   );
   lines.push(
     `| **Est. Transfer Baseline**\\* | ${formatMs(totals.estTransferBaselineMs)} | ${diff ? formatDeltaMs(diff.transferMsDelta) : "\u2014"} | \u2014 | \u2014 |`
@@ -3445,7 +3445,7 @@ function renderMarkdownReport(report, top = 8) {
   }
   lines.push("");
   lines.push(
-    `<sub>* Pure network transfer baseline at ${report.network.label}; excludes JS/Wasm parsing and GPU shader compilation. Est. GPU VRAM assumes all non-icon textures resident concurrently (worst-case). Audited by <a href="https://www.npmjs.com/package/glxray">glxray</a> v${report.toolVersion}.</sub>`
+    `<sub>* Pure network transfer baseline at ${report.network.label}; excludes JS/Wasm parsing and GPU shader compilation. ** Static texture & geometry VRAM estimate only (excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and live device peak). Audited by <a href="https://www.npmjs.com/package/glxray">glxray</a> v${report.toolVersion}.</sub>`
   );
   return lines.join("\n");
 }
@@ -3663,7 +3663,7 @@ function renderHtmlReport(report) {
     <div class="panel-head">
       <h2 class="panel-title" id="treemap-title">Asset Treemap</h2>
       <div class="tabs" role="tablist">
-        <button class="tab active" data-mode="vram">Est. GPU VRAM</button>
+        <button class="tab active" data-mode="vram">Static Asset VRAM</button>
         <button class="tab" data-mode="transfer">Transfer (Brotli)</button>
         <button class="tab" data-mode="disk">Disk Size</button>
       </div>
@@ -3740,9 +3740,9 @@ document.getElementById('cards').innerHTML = [
     status: tBudget ? tBudget.status : null
   },
   {
-    label: 'Est. GPU VRAM (Peak)',
+    label: 'Est. Static Asset VRAM',
     val: fmtBytes(DATA.totals.estVramBytes),
-    sub: 'tex ' + fmtBytes(DATA.totals.estTextureVramBytes) + ' + geo ' + fmtBytes(DATA.totals.estGeometryVramBytes) + (vBudget && vBudget.failLimit ? ' \xB7 limit ' + fmtBytes(vBudget.failLimit) : ''),
+    sub: 'tex ' + fmtBytes(DATA.totals.estTextureVramBytes) + ' + geo ' + fmtBytes(DATA.totals.estGeometryVramBytes) + ' (excl. RenderTargets)' + (vBudget && vBudget.failLimit ? ' \xB7 limit ' + fmtBytes(vBudget.failLimit) : ''),
     status: vBudget ? vBudget.status : null
   },
   {
@@ -3820,7 +3820,7 @@ function renderTreemap() {
   const H = box.clientHeight;
   const mapped = DATA.items.map(it => ({ ...it, val: it[currentMode] || 0 })).filter(it => it.val > 0);
   const totalVal = mapped.reduce((s, d) => s + d.val, 0);
-  const titleMap = { vram: 'Est. GPU VRAM Treemap', transfer: 'Brotli Transfer Treemap', disk: 'Disk Size Treemap' };
+  const titleMap = { vram: 'Est. Static Asset VRAM Treemap (Textures + Geometry)', transfer: 'Brotli Transfer Treemap', disk: 'Disk Size Treemap' };
   document.getElementById('treemap-title').textContent = titleMap[currentMode] + ' (' + fmtBytes(totalVal) + ')';
 
   svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
@@ -3859,7 +3859,7 @@ function renderTreemap() {
       tooltip.innerHTML =
         '<div style="font-weight:700;margin-bottom:4px;word-break:break-all">' + esc(r.path) + '</div>' +
         '<div>Disk: ' + fmtBytes(r.disk) + ' \xB7 Transfer(br): ' + fmtBytes(r.transfer) + '</div>' +
-        '<div style="color:#fb7185;font-weight:700">Est. VRAM: ' + fmtBytes(r.vram) + '</div>' +
+        '<div style="color:#fb7185;font-weight:700">Static VRAM: ' + fmtBytes(r.vram) + '</div>' +
         '<div style="color:#94a3b8;margin-top:4px">' + esc(r.meta) + '</div>';
     });
     el.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });
@@ -4004,7 +4004,7 @@ async function analyzeDirectory(options) {
   );
   const caveats = [
     `Transfer time is a pure network baseline at ${network.label}; excludes JS/Wasm parse & instantiation, HTTP/2 concurrency variance, and GPU shader compilation.`,
-    "Est. GPU VRAM assumes all non-icon textures in this build are resident simultaneously (worst-case peak) with RGBA8 + mipmaps for uncompressed formats."
+    "Est. Static Asset VRAM estimates decoded texture + geometry buffers only (RGBA8 + mipmaps for uncompressed images; block-accurate mip sum for KTX2) assuming all non-icon textures are loaded together \u2014 it does NOT measure live device peak VRAM (excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and dynamic allocations)."
   ];
   if (raw.engines.opaqueContainers.length > 0) {
     caveats.push(

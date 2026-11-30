@@ -11,14 +11,14 @@ npx glxray ./dist --preset mobile-ios
 
 Scanned directly from official [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) and [Three.js Examples](https://github.com/mrdoob/three.js) in **0.54 seconds** (`node benchmarks/run.mjs`):
 
-| Public Model | Disk Size | Brotli Transfer | Est. GPU VRAM | Hidden Expansion Highlight |
+| Public Model | Disk Size | Brotli Transfer | Est. Static Asset VRAM\*\* | Hidden Expansion Highlight |
 | :--- | ---: | ---: | ---: | :--- |
 | **`DamagedHelmet.glb`** | 3.60 MB | 3.21 MB | **107.2 MB** (`29.8×`) | 95.2 KB emissive JPG → **21.33 MB VRAM** (`229×`) |
 | **`LittlestTokyo.glb`** *(Draco)* | 3.94 MB | 3.44 MB | **108.1 MB** (`27.4×`) | 1.41 MB 4K JPG → **85.33 MB VRAM** (`60.5×`) |
 | **`DragonAttenuation.glb`** | 6.11 MB | 3.78 MB | **48.21 MB** (`7.9×`) | **2.5 KB** 2K PNG → **21.33 MB VRAM** (`8,916×`!) |
 | **`ChronographWatch.glb`** | 7.10 MB | 5.65 MB | **72.25 MB** (`10.2×`) | 3× 2K PNGs → **64.0 MB VRAM** |
 | **`MosquitoInAmber.glb`** | 23.11 MB | 22.57 MB | **235.7 MB** (`10.2×`) | 2× 4K textures → **170.7 MB VRAM** |
-| **Combined 5-Model Scene** | 43.85 MB | 38.65 MB | **571.5 MB 🔴 FAIL** | Exceeds 256 MB iOS Safari safety ceiling (`2.2×`) |
+| **Combined 5-Model Scene** | 43.85 MB | 38.65 MB | **571.5 MB 🔴 FAIL** | Exceeds 256 MB mobile-ios static texture budget (`2.2×`) |
 
 ### Verified Before / After (`MosquitoInAmber.glb` + `DamagedHelmet.glb`)
 
@@ -28,7 +28,7 @@ Running `glxray`'s prescribed `gltf-transform resize` + `meshopt` commands (even
 | :--- | ---: | ---: | ---: |
 | **Disk Size** | 26.71 MB | 11.63 MB | **-15.08 MB (-56%)** |
 | **Brotli Transfer** | 25.78 MB 🔴 | 11.52 MB 🟡 | **-14.26 MB (-55%)** |
-| **Est. GPU VRAM** | 342.9 MB 🔴 | **134.0 MB 🟢** | **-208.8 MB (-61%)** |
+| **Est. Static Asset VRAM**\*\* | 342.9 MB 🔴 | **134.0 MB 🟢** | **-208.8 MB (-61%)** |
 | **Est. 4G Transfer Baseline**\* | 21.8s | 9.8s | **-12.0s** |
 
 *(Add KTX2 UASTC/ETC1S to drop VRAM another ~4× down to ~35 MB.)*
@@ -64,7 +64,7 @@ A `dist/` folder that looks like **12 MB on disk** can explode to **340+ MB of G
 | **HDR / EXR** | `RGBA16F` HalfFloat base (8 B/px, 64 bpp; +PMREM note if used as envMap) | 4K×2K = **64.0 MB** |
 
 - **\*Transfer time (`estTransferBaselineMs`)** is strictly a **pure network transfer baseline** (`bytes * 8 / bandwidth + RTT`) and explicitly excludes JS/Wasm parse, instantiation, HTTP/2 concurrency variance, and GPU shader compilation.
-- **Est. GPU VRAM** represents a **worst-case concurrent peak** across non-icon textures in `dist/` (favicons / OG / PWA icons are excluded automatically).
+- **Static Asset VRAM (`estVramBytes`)** is a **static texture & geometry memory estimate** assuming non-icon assets in `dist/` are decoded together (favicons / OG / PWA icons are excluded automatically). It is **not** a live device peak VRAM profiler — runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, PMREM cubemaps, and dynamically generated textures add on top of this static baseline.
 - **Unity WebGL `.data` / Godot `.pck`**: v0.1 checks outer delivery compression and platform budgets without unpacking proprietary engine containers.
 
 ## Quick Usage
