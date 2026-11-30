@@ -1,0 +1,77 @@
+name: Action E2E Self-Test
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  e2e-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate deterministic base & PR synthetic WebGL dist fixtures
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const makePng = (w, h) => {
+              const b = Buffer.alloc(64);
+              Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]).copy(b, 0);
+              b.writeUInt32BE(13, 8); b.write("IHDR", 12);
+              b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20);
+              b[24] = 8; b[25] = 6;
+              return b;
+            };
+            fs.mkdirSync("/tmp/base-dist/assets", { recursive: true });
+            fs.writeFileSync("/tmp/base-dist/index.html", "<!doctype html><script type=module src=/app.js></script>");
+            fs.writeFileSync("/tmp/base-dist/app.js", "import * as THREE from \"three\"; console.log(THREE.WebGLRenderer);");
+            fs.writeFileSync("/tmp/base-dist/assets/albedo.png", makePng(1024, 1024));
+
+            fs.mkdirSync("/tmp/pr-dist/assets", { recursive: true });
+            fs.writeFileSync("/tmp/pr-dist/index.html", "<!doctype html><script src=/app.js></script>");
+            fs.writeFileSync("/tmp/pr-dist/app.js", "import * as THREE from \"three\"; console.log(THREE.WebGLRenderer);");
+            fs.writeFileSync("/tmp/pr-dist/assets/albedo.png", makePng(1024, 1024));
+            fs.writeFileSync("/tmp/pr-dist/assets/hero_4k.png", makePng(4096, 4096));
+          '
+
+      - name: Produce base report JSON
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            execFileSync("node", ["dist/action.mjs"], {
+              stdio: "inherit",
+              env: {
+                ...process.env,
+                INPUT_DIR: "/tmp/base-dist",
+                INPUT_PRESET: "mobile-ios",
+                "INPUT_JSON-OUT": "/tmp/base-report.json",
+                INPUT_COMMENT: "false",
+                "INPUT_FAIL-ON-BUDGET": "false"
+              }
+            });
+          '
+
+      - name: Run glxray GitHub Action with PR Sticky Comment & Diff
+        id: glxray
+        uses: ./
+        with:
+          dir: /tmp/pr-dist
+          preset: mobile-ios
+          compare: /tmp/base-report.json
+          html-out: /tmp/pr-glxray-report.html
+          comment: 'true'
+          fail-on-budget: 'false'
+
+      - name: Assert Action outputs & HTML artifact
+        run: |
+          echo "status=${{ steps.glxray.outputs.status }}"
+          echo "vram-bytes=${{ steps.glxray.outputs.vram-bytes }}"
+          test "${{ steps.glxray.outputs.status }}" = "warn"
+          test -s /tmp/pr-glxray-report.html
+          grep -q "Est. GPU VRAM" /tmp/pr-glxray-report.html

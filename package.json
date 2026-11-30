@@ -4,6 +4,14 @@
   "description": "Static X-ray for WebGL, Three.js & Web Game builds — catches hidden GPU VRAM bombs, transfer bloat, and platform budget regressions in <2s without a headless browser.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xiaoxiath/glxray.git"
+  },
+  "homepage": "https://github.com/xiaoxiath/glxray#readme",
+  "bugs": {
+    "url": "https://github.com/xiaoxiath/glxray/issues"
+  },
   "engines": {
     "node": ">=20.1.0"
   },

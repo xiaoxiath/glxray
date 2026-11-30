@@ -3423,7 +3423,12 @@ function renderMarkdownReport(report, top = 8) {
         `| \`${rx.severity.toUpperCase()}\` | \`${escapePipe(rx.target)}\` | ${escapePipe(rx.title)} | ${saveParts.join(", ") || "See detail"} |`
       );
     }
-    const withCommands = report.prescriptions.filter((p) => p.command).slice(0, 5);
+    const seenCmds = /* @__PURE__ */ new Set();
+    const withCommands = report.prescriptions.filter((p) => {
+      if (!p.command || seenCmds.has(p.command)) return false;
+      seenCmds.add(p.command);
+      return true;
+    }).slice(0, 5);
     if (withCommands.length > 0) {
       lines.push("");
       lines.push("<details>");
