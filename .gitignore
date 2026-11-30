@@ -1,0 +1,9 @@
+node_modules/
+dist/
+!dist/action.mjs
+coverage/
+*.tgz
+.DS_Store
+glxray-report.html
+glxray-report.json
+benchmarks/cache/

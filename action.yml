@@ -1,0 +1,62 @@
+name: 'glxray WebGL & Web Game Build Audit'
+description: 'Static X-ray for WebGL/Three.js/H5 game builds: audits Disk, Brotli Transfer, Est. GPU VRAM, and posts PR Sticky Comments.'
+author: 'glxray contributors'
+branding:
+  icon: 'activity'
+  color: 'red'
+
+inputs:
+  dir:
+    description: 'Build output directory to audit'
+    required: false
+    default: './dist'
+  preset:
+    description: 'Budget preset (mobile-ios, youtube-playables, crazygames-mobile, poki, playable-ad)'
+    required: false
+    default: 'mobile-ios'
+  network:
+    description: 'Network transfer baseline profile (4g-typical, fast-4g, slow-4g, wifi)'
+    required: false
+    default: '4g-typical'
+  config:
+    description: 'Optional path to glxray.config.json'
+    required: false
+    default: ''
+  compare:
+    description: 'Optional baseline full report JSON from base branch for PR file-level diffs'
+    required: false
+    default: ''
+  json-out:
+    description: 'Optional path to save full JSON report (e.g. for artifact upload)'
+    required: false
+    default: ''
+  html-out:
+    description: 'Optional path to save single-file offline HTML dual-view Treemap report'
+    required: false
+    default: ''
+  comment:
+    description: 'Post or update a sticky PR comment with audit & diff table'
+    required: false
+    default: 'true'
+  fail-on-budget:
+    description: 'Fail the workflow step when hard budget thresholds are exceeded'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token for posting sticky PR comments'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  status:
+    description: 'Overall verdict: pass, warn, or fail'
+  brotli-bytes:
+    description: 'Total Brotli transfer bytes'
+  vram-bytes:
+    description: 'Estimated worst-case peak GPU VRAM bytes'
+  transfer-baseline-ms:
+    description: 'Pure network transfer baseline in ms (excludes JS/Wasm parse & shader compile)'
+
+runs:
+  using: 'node20'
+  main: 'dist/action.mjs'

@@ -1,0 +1,63 @@
+{
+  "name": "glxray",
+  "version": "0.1.0",
+  "description": "Static X-ray for WebGL, Three.js & Web Game builds — catches hidden GPU VRAM bombs, transfer bloat, and platform budget regressions in <2s without a headless browser.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.1.0"
+  },
+  "bin": {
+    "glxray": "./dist/cli.mjs"
+  },
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist/cli.mjs",
+    "dist/index.mjs",
+    "dist/*.d.ts",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "webgl",
+    "webgpu",
+    "threejs",
+    "gltf",
+    "glb",
+    "ktx2",
+    "vram",
+    "bundle-analyzer",
+    "performance-budget",
+    "web-game",
+    "youtube-playables",
+    "playable-ads",
+    "github-action",
+    "cli"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "image-size": "^2.2.0",
+    "ktx-parse": "^2.0.0",
+    "picocolors": "^1.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.2",
+    "vitest": "^5.1.2"
+  }
+}
