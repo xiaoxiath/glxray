@@ -19,4 +19,5 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Smoke test CLI skill output
-        run: node dist/cli.mjs skill | grep -q "name: glxray"
+        run: |
+          node dist/cli.mjs skill | grep -q "name: glxray"
