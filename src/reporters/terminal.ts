@@ -154,6 +154,22 @@ export function renderTerminalReport(report: ScanReport, top = 8): string {
     }
   }
 
+  // Remote asset URLs referenced in code (unaudited by offline scan)
+  if (report.remoteAssets.length > 0) {
+    lines.push('');
+    lines.push(
+      `${pc.bold('  REMOTE ASSET URLS DETECTED')} ${pc.dim(
+        `(${report.remoteAssets.length} unaudited by static scan)`,
+      )}`,
+    );
+    for (const r of report.remoteAssets.slice(0, 5)) {
+      lines.push(`  ${pc.yellow(`[${r.kind}]`.padEnd(10))} ${r.url}`);
+    }
+    if (report.remoteAssets.length > 5) {
+      lines.push(pc.dim(`  ... and ${report.remoteAssets.length - 5} more`));
+    }
+  }
+
   // Actionable prescriptions
   lines.push('');
   if (report.prescriptions.length === 0) {

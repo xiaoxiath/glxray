@@ -2249,7 +2249,7 @@ function needsUastc(tex) {
 function shellQuote(p) {
   return /^[a-zA-Z0-9._/\-]+$/.test(p) ? p : `"${p.replace(/"/g, '\\"')}"`;
 }
-function generatePrescriptions(assets, textures, htmlFindings, network, maxTextureDimension = 2048) {
+function generatePrescriptions(assets, textures, htmlFindings, network, maxTextureDimension = 2048, remoteAssets = []) {
   const prescriptions = [];
   let seq = 1;
   const nextId = () => `RX-${String(seq++).padStart(2, "0")}`;
@@ -2302,6 +2302,30 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
     const isOversized = maxDim > maxTextureDimension;
     const isHeavyUncompressed = maxDim >= 1024 || tex.estVramBytes >= 4 * MB;
     if (!isOversized && !isHeavyUncompressed) continue;
+    if (tex.slot === "dom-image") {
+      const targetDim2 = isOversized ? maxTextureDimension : maxDim;
+      const scale2 = isOversized ? targetDim2 / maxDim : 1;
+      const newW2 = Math.max(4, Math.round(tex.width * scale2));
+      const newH2 = Math.max(4, Math.round(tex.height * scale2));
+      const targetMem = Math.round(tex.estVramBytes * scale2 * scale2);
+      const saveMem = Math.max(0, tex.estVramBytes - targetMem);
+      const saveTransfer2 = Math.round(tex.diskBytes * (isOversized ? 0.6 : tex.format === "png" ? 0.55 : 0.25));
+      const outWebp = `${tex.name.replace(/\.[^.]+$/, "")}.webp`;
+      const scaleFilter = isOversized ? `-vf scale=${newW2}:${newH2} ` : "";
+      prescriptions.push({
+        id: nextId(),
+        rule: isOversized ? "DOM_IMAGE_OVERSIZED" : "DOM_IMAGE_UNOPTIMIZED",
+        severity: tex.estVramBytes >= 40 * MB ? "high" : "medium",
+        target: tex.sourcePath,
+        title: isOversized ? `Oversized DOM image (${tex.width}x${tex.height} ${tex.format.toUpperCase()})` : `Heavy DOM ${tex.format.toUpperCase()} image (${tex.width}x${tex.height})`,
+        detail: `Referenced by HTML/CSS (not KTX2-compatible). Disk ${formatBytes(tex.diskBytes)} decodes to ~${formatBytes(tex.estVramBytes)} raster memory. ${isOversized ? `Resize to ${newW2}x${newH2} and convert to WebP/AVIF.` : "Convert to WebP/AVIF to shrink transfer."}`,
+        estSaveTransferBytes: saveTransfer2,
+        estSaveVramBytes: saveMem,
+        estSaveTransferMs: calcTransferDeltaMs(saveTransfer2, network),
+        command: `ffmpeg -i ${shellQuote(tex.sourcePath)} ${scaleFilter}-quality 82 ${shellQuote(outWebp)}`
+      });
+      continue;
+    }
     const uastc = needsUastc(tex);
     const targetDim = isOversized ? maxTextureDimension : maxDim;
     const scale = isOversized ? targetDim / maxDim : 1;
@@ -2333,13 +2357,14 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
     const isTrueVramBomb = tex.estVramBytes >= 16 * MB;
     const severity = tex.estVramBytes >= 40 * MB ? "critical" : isTrueVramBomb ? "high" : "medium";
     const slotNote = tex.slot !== "standalone" && tex.slot !== "unknown" ? ` [${tex.slot}]` : "";
+    const domCaveat = !tex.embeddedIn && tex.slot === "standalone" ? " (If rendered via DOM <img> instead of WebGL, resize & use WebP/AVIF rather than KTX2.)" : "";
     prescriptions.push({
       id: nextId(),
       rule: isOversized ? "VRAM_BOMB_RESIZE_AND_KTX2" : "TEXTURE_UNCOMPRESSED_GPU",
       severity,
       target: tex.sourcePath,
       title: isOversized ? isTrueVramBomb ? `VRAM bomb: ${tex.width}x${tex.height} uncompressed ${tex.format.toUpperCase()}${slotNote}` : `Oversized texture dimension (${tex.width}x${tex.height} > ${maxTextureDimension}px) ${tex.format.toUpperCase()}${slotNote}` : `Uncompressed ${tex.width}x${tex.height} ${tex.format.toUpperCase()} texture${slotNote}`,
-      detail: `Disk ${formatBytes(tex.diskBytes)} expands to ${formatBytes(tex.estVramBytes)} VRAM (${tex.vramFormula}). ${isOversized ? `Resize to ${newW}x${newH} + convert to ` : "Convert to "}KTX2 (${ktxMode.toUpperCase()}) -> est. ${formatBytes(targetVram)} VRAM.`,
+      detail: `Disk ${formatBytes(tex.diskBytes)} expands to ${formatBytes(tex.estVramBytes)} VRAM (${tex.vramFormula}). ${isOversized ? `Resize to ${newW}x${newH} + convert to ` : "Convert to "}KTX2 (${ktxMode.toUpperCase()}) -> est. ${formatBytes(targetVram)} VRAM.${domCaveat}`,
       estSaveTransferBytes: saveTransfer,
       estSaveVramBytes: saveVram,
       estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
@@ -2507,6 +2532,22 @@ function generatePrescriptions(assets, textures, htmlFindings, network, maxTextu
       });
     }
   }
+  const heavyRemote = remoteAssets.filter((r) => r.kind === "3d" || r.kind === "wasm");
+  if (heavyRemote.length > 0 || remoteAssets.length >= 3) {
+    const sampleUrls = (heavyRemote.length > 0 ? heavyRemote : remoteAssets).slice(0, 3).map((r) => r.url).join(", ");
+    const targetRef = (heavyRemote[0] ?? remoteAssets[0]).referencedBy[0] ?? "dist/";
+    prescriptions.push({
+      id: nextId(),
+      rule: "UNAUDITED_REMOTE_ASSETS",
+      severity: heavyRemote.length > 0 ? "medium" : "low",
+      target: targetRef,
+      title: `${remoteAssets.length} remote asset URL(s) fetched at runtime (${heavyRemote.length} 3D/Wasm) \u2014 unaudited by local scan`,
+      detail: `Remote CDN assets are excluded from local dist/ Disk/Transfer/VRAM totals. Sample: ${sampleUrls}${remoteAssets.length > 3 ? ` (+${remoteAssets.length - 3} more)` : ""}. Download or audit CDN assets before shipping to mobile.`,
+      estSaveTransferBytes: 0,
+      estSaveVramBytes: 0,
+      estSaveTransferMs: 0
+    });
+  }
   prescriptions.sort((a, b) => {
     const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
     if (sevDiff !== 0) return sevDiff;
@@ -2654,6 +2695,7 @@ function buildImageSlotMap(json) {
     emissive: 2,
     occlusion: 1,
     environment: 1,
+    "dom-image": 0,
     standalone: 0,
     unknown: 0
   };
@@ -3000,6 +3042,65 @@ var TEXTURE_EXTS = /* @__PURE__ */ new Set([
 ]);
 var AUDIO_EXTS = /* @__PURE__ */ new Set([".wav", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".flac"]);
 var FONT_EXTS = /* @__PURE__ */ new Set([".woff2", ".woff", ".ttf", ".otf", ".eot"]);
+var REMOTE_ASSET_URL_RE = /["'`](https?:\/\/[^\s"'`<>\\]{6,300}?\.(glb|gltf|ktx2|hdr|exr|wasm|png|jpe?g|webp|avif|mp3|ogg|wav|mp4|webm)(?:[?#][^\s"'`<>\\]*)?)["'`]/gi;
+var IGNORED_REMOTE_HOSTS = [
+  "localhost",
+  "127.0.0.1",
+  "0.0.0.0",
+  "example.com",
+  "example.org",
+  "example.net",
+  "w3.org",
+  "schema.org",
+  "github.com",
+  "npmjs.org",
+  "developer.mozilla.org"
+];
+var DOM_IMG_REF_RE = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
+var CSS_URL_REF_RE = /url\(\s*["']?([^"')]+)["']?\s*\)/gi;
+function classifyRemoteKind(ext) {
+  const e = ext.toLowerCase();
+  if (e === "glb" || e === "gltf" || e === "ktx2" || e === "hdr" || e === "exr") return "3d";
+  if (e === "wasm") return "wasm";
+  if (e === "mp3" || e === "ogg" || e === "wav") return "audio";
+  if (e === "mp4" || e === "webm") return "video";
+  return "texture";
+}
+function isIgnoredRemoteUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host.endsWith(".example") || host.endsWith(".local") || host.endsWith(".invalid")) {
+      return true;
+    }
+    return IGNORED_REMOTE_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return true;
+  }
+}
+function collectRemoteAssetUrls(text, sourceRelPath, map) {
+  const slice = text.length > 4e6 ? text.slice(0, 4e6) : text;
+  for (const match of slice.matchAll(REMOTE_ASSET_URL_RE)) {
+    const url = match[1];
+    const ext = match[2];
+    if (!url || !ext || url.includes("${") || isIgnoredRemoteUrl(url)) continue;
+    const existing = map.get(url);
+    if (existing) {
+      existing.refs.add(sourceRelPath);
+    } else if (map.size < 100) {
+      map.set(url, { kind: classifyRemoteKind(ext), refs: /* @__PURE__ */ new Set([sourceRelPath]) });
+    }
+  }
+}
+function extractDomImageRefs(text, isCss, refs) {
+  const re = isCss ? CSS_URL_REF_RE : DOM_IMG_REF_RE;
+  for (const match of text.matchAll(re)) {
+    const raw = match[1]?.trim();
+    if (!raw || raw.startsWith("data:") || /^https?:\/\//i.test(raw)) continue;
+    const clean = raw.split(/[?#]/)[0]?.replace(/^\.?\//, "");
+    if (clean) refs.add(clean.toLowerCase());
+  }
+}
 function toPosixPath(p) {
   return p.split("\\").join("/");
 }
@@ -3085,6 +3186,8 @@ async function scanBuildDirectory(targetDir, config) {
   }
   const htmlTexts = [];
   const jsSamples = [];
+  const remoteUrlMap = /* @__PURE__ */ new Map();
+  const domImageRefs = /* @__PURE__ */ new Set();
   const fileList = Array.from(groups.values());
   const assets = await mapWithConcurrency(fileList, 8, async (group) => {
     const ext = extname(group.logicalRelPath).toLowerCase();
@@ -3163,9 +3266,22 @@ async function scanBuildDirectory(targetDir, config) {
       } else if (category === "audio") {
         entry.audio = parseAudioBuffer(primaryBuf, ext);
       } else if (category === "html") {
-        htmlTexts.push({ path: group.logicalRelPath, text: primaryBuf.toString("utf8") });
-      } else if (category === "js" && jsSamples.length < 8) {
-        jsSamples.push(primaryBuf.subarray(0, 65536).toString("utf8"));
+        const text = primaryBuf.toString("utf8");
+        htmlTexts.push({ path: group.logicalRelPath, text });
+        extractDomImageRefs(text, false, domImageRefs);
+        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+      } else if (category === "css") {
+        const text = primaryBuf.toString("utf8");
+        extractDomImageRefs(text, true, domImageRefs);
+        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+      } else if (category === "js") {
+        const text = primaryBuf.toString("utf8");
+        if (jsSamples.length < 8) {
+          jsSamples.push(text.slice(0, 65536));
+        }
+        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+      } else if (ext === ".json" && primaryBuf.byteLength <= 2 * 1024 * 1024) {
+        collectRemoteAssetUrls(primaryBuf.toString("utf8"), group.logicalRelPath, remoteUrlMap);
       }
     }
     return entry;
@@ -3184,6 +3300,19 @@ async function scanBuildDirectory(targetDir, config) {
       }
     }
   }
+  if (domImageRefs.size > 0) {
+    for (const asset of assets) {
+      if (!asset.texture || asset.texture.slot !== "standalone") continue;
+      const lowerPath = asset.path.toLowerCase();
+      const baseName = lowerPath.split("/").pop() ?? lowerPath;
+      for (const ref of domImageRefs) {
+        if (lowerPath === ref || lowerPath.endsWith(`/${ref}`) || baseName === ref) {
+          asset.texture.slot = "dom-image";
+          break;
+        }
+      }
+    }
+  }
   const textures = [];
   for (const asset of assets) {
     if (asset.texture && !asset.excludedFromVram) {
@@ -3193,6 +3322,18 @@ async function scanBuildDirectory(targetDir, config) {
       textures.push(...asset.glb.embeddedTextures);
     }
   }
+  const remoteKindRank = {
+    "3d": 5,
+    wasm: 4,
+    video: 3,
+    texture: 2,
+    audio: 1
+  };
+  const remoteAssets = Array.from(remoteUrlMap.entries()).map(([url, info]) => ({
+    url,
+    kind: info.kind,
+    referencedBy: Array.from(info.refs).slice(0, 5)
+  })).sort((a, b) => remoteKindRank[b.kind] - remoteKindRank[a.kind] || a.url.localeCompare(b.url)).slice(0, 50);
   const largeWasmPaths = assets.filter((a) => a.category === "wasm" && a.diskBytes >= 256 * 1024).map((a) => a.path);
   const htmlFindings = htmlTexts.map(
     (h) => analyzeHtmlEntry(h.path, h.text, largeWasmPaths)
@@ -3204,6 +3345,7 @@ async function scanBuildDirectory(targetDir, config) {
     assets,
     textures,
     htmlFindings,
+    remoteAssets,
     engines,
     ignoredSourceMaps
   };
@@ -3307,6 +3449,20 @@ function renderTerminalReport(report, top = 8) {
           `<- ${padEnd(formatBytes(tex.diskBytes), 9)} (${ratio}x)`
         )} ${tex.width}x${tex.height} ${tex.format.toUpperCase()}  ${tex.sourcePath}`
       );
+    }
+  }
+  if (report.remoteAssets.length > 0) {
+    lines.push("");
+    lines.push(
+      `${import_picocolors.default.bold("  REMOTE ASSET URLS DETECTED")} ${import_picocolors.default.dim(
+        `(${report.remoteAssets.length} unaudited by static scan)`
+      )}`
+    );
+    for (const r of report.remoteAssets.slice(0, 5)) {
+      lines.push(`  ${import_picocolors.default.yellow(`[${r.kind}]`.padEnd(10))} ${r.url}`);
+    }
+    if (report.remoteAssets.length > 5) {
+      lines.push(import_picocolors.default.dim(`  ... and ${report.remoteAssets.length - 5} more`));
     }
   }
   lines.push("");
@@ -3442,6 +3598,13 @@ function renderMarkdownReport(report, top = 8) {
       lines.push("```");
       lines.push("</details>");
     }
+  }
+  if (report.remoteAssets.length > 0) {
+    const heavyCount = report.remoteAssets.filter((r) => r.kind === "3d" || r.kind === "wasm").length;
+    lines.push("");
+    lines.push(
+      `> \u26A0\uFE0F **Unaudited Remote Assets**: Detected ${report.remoteAssets.length} hardcoded CDN/remote asset URL(s) (${heavyCount} 3D/Wasm) in JS/HTML/JSON \u2014 not counted in local \`dist/\` totals.`
+    );
   }
   lines.push("");
   lines.push(
@@ -4000,12 +4163,18 @@ async function analyzeDirectory(options) {
     raw.textures,
     raw.htmlFindings,
     network,
-    maxTexDimLimit
+    maxTexDimLimit,
+    raw.remoteAssets
   );
   const caveats = [
     `Transfer time is a pure network baseline at ${network.label}; excludes JS/Wasm parse & instantiation, HTTP/2 concurrency variance, and GPU shader compilation.`,
     "Est. Static Asset VRAM estimates decoded texture + geometry buffers only (RGBA8 + mipmaps for uncompressed images; block-accurate mip sum for KTX2) assuming all non-icon textures are loaded together \u2014 it does NOT measure live device peak VRAM (excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and dynamic allocations)."
   ];
+  if (raw.remoteAssets.length > 0) {
+    caveats.push(
+      `Detected ${raw.remoteAssets.length} hardcoded remote asset URL(s) in JS/HTML/JSON; remote CDN payloads are not fetched or counted in local Disk/Transfer/VRAM totals.`
+    );
+  }
   if (raw.engines.opaqueContainers.length > 0) {
     caveats.push(
       `Opaque engine container(s) detected (${raw.engines.opaqueContainers.map((c) => c.path).join(", ")}): v0.1 checks outer compression & platform budgets only without unpacking Unity .data / Godot .pck internals.`
@@ -4027,6 +4196,7 @@ async function analyzeDirectory(options) {
     budgets,
     engines: raw.engines,
     htmlFindings: raw.htmlFindings,
+    remoteAssets: raw.remoteAssets,
     prescriptions,
     assets: raw.assets,
     textures: raw.textures,

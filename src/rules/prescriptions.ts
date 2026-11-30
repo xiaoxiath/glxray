@@ -6,6 +6,7 @@ import type {
   NetworkProfile,
   Prescription,
   PrescriptionSeverity,
+  RemoteAssetRef,
   TextureInfo,
 } from '../types.js';
 
@@ -35,6 +36,7 @@ export function generatePrescriptions(
   htmlFindings: HtmlFinding[],
   network: NetworkProfile,
   maxTextureDimension = 2048,
+  remoteAssets: RemoteAssetRef[] = [],
 ): Prescription[] {
   const prescriptions: Prescription[] = [];
   let seq = 1;
@@ -97,6 +99,36 @@ export function generatePrescriptions(
 
     if (!isOversized && !isHeavyUncompressed) continue;
 
+    // Confirmed HTML <img> or CSS url() image: recommend resize + WebP (NOT KTX2!)
+    if (tex.slot === 'dom-image') {
+      const targetDim = isOversized ? maxTextureDimension : maxDim;
+      const scale = isOversized ? targetDim / maxDim : 1;
+      const newW = Math.max(4, Math.round(tex.width * scale));
+      const newH = Math.max(4, Math.round(tex.height * scale));
+      const targetMem = Math.round(tex.estVramBytes * scale * scale);
+      const saveMem = Math.max(0, tex.estVramBytes - targetMem);
+      const saveTransfer = Math.round(tex.diskBytes * (isOversized ? 0.6 : tex.format === 'png' ? 0.55 : 0.25));
+      const outWebp = `${tex.name.replace(/\.[^.]+$/, '')}.webp`;
+      const scaleFilter = isOversized ? `-vf scale=${newW}:${newH} ` : '';
+      prescriptions.push({
+        id: nextId(),
+        rule: isOversized ? 'DOM_IMAGE_OVERSIZED' : 'DOM_IMAGE_UNOPTIMIZED',
+        severity: tex.estVramBytes >= 40 * MB ? 'high' : 'medium',
+        target: tex.sourcePath,
+        title: isOversized
+          ? `Oversized DOM image (${tex.width}x${tex.height} ${tex.format.toUpperCase()})`
+          : `Heavy DOM ${tex.format.toUpperCase()} image (${tex.width}x${tex.height})`,
+        detail: `Referenced by HTML/CSS (not KTX2-compatible). Disk ${formatBytes(tex.diskBytes)} decodes to ~${formatBytes(tex.estVramBytes)} raster memory. ${
+          isOversized ? `Resize to ${newW}x${newH} and convert to WebP/AVIF.` : 'Convert to WebP/AVIF to shrink transfer.'
+        }`,
+        estSaveTransferBytes: saveTransfer,
+        estSaveVramBytes: saveMem,
+        estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
+        command: `ffmpeg -i ${shellQuote(tex.sourcePath)} ${scaleFilter}-quality 82 ${shellQuote(outWebp)}`,
+      });
+      continue;
+    }
+
     const uastc = needsUastc(tex);
     const targetDim = isOversized ? maxTextureDimension : maxDim;
     const scale = isOversized ? targetDim / maxDim : 1;
@@ -149,6 +181,9 @@ export function generatePrescriptions(
           : 'medium';
 
     const slotNote = tex.slot !== 'standalone' && tex.slot !== 'unknown' ? ` [${tex.slot}]` : '';
+    const domCaveat = !tex.embeddedIn && tex.slot === 'standalone'
+      ? ' (If rendered via DOM <img> instead of WebGL, resize & use WebP/AVIF rather than KTX2.)'
+      : '';
     prescriptions.push({
       id: nextId(),
       rule: isOversized ? 'VRAM_BOMB_RESIZE_AND_KTX2' : 'TEXTURE_UNCOMPRESSED_GPU',
@@ -161,7 +196,7 @@ export function generatePrescriptions(
         : `Uncompressed ${tex.width}x${tex.height} ${tex.format.toUpperCase()} texture${slotNote}`,
       detail: `Disk ${formatBytes(tex.diskBytes)} expands to ${formatBytes(tex.estVramBytes)} VRAM (${tex.vramFormula}). ${
         isOversized ? `Resize to ${newW}x${newH} + convert to ` : 'Convert to '
-      }KTX2 (${ktxMode.toUpperCase()}) -> est. ${formatBytes(targetVram)} VRAM.`,
+      }KTX2 (${ktxMode.toUpperCase()}) -> est. ${formatBytes(targetVram)} VRAM.${domCaveat}`,
       estSaveTransferBytes: saveTransfer,
       estSaveVramBytes: saveVram,
       estSaveTransferMs: calcTransferDeltaMs(saveTransfer, network),
@@ -349,6 +384,27 @@ export function generatePrescriptions(
         estSaveTransferMs: calcTransferDeltaMs(Math.round(asset.brotliBytes * 0.25), network),
       });
     }
+  }
+
+  // 10. Unaudited remote CDN 3D / media assets referenced in JS/HTML/JSON
+  const heavyRemote = remoteAssets.filter((r) => r.kind === '3d' || r.kind === 'wasm');
+  if (heavyRemote.length > 0 || remoteAssets.length >= 3) {
+    const sampleUrls = (heavyRemote.length > 0 ? heavyRemote : remoteAssets)
+      .slice(0, 3)
+      .map((r) => r.url)
+      .join(', ');
+    const targetRef = (heavyRemote[0] ?? remoteAssets[0])!.referencedBy[0] ?? 'dist/';
+    prescriptions.push({
+      id: nextId(),
+      rule: 'UNAUDITED_REMOTE_ASSETS',
+      severity: heavyRemote.length > 0 ? 'medium' : 'low',
+      target: targetRef,
+      title: `${remoteAssets.length} remote asset URL(s) fetched at runtime (${heavyRemote.length} 3D/Wasm) — unaudited by local scan`,
+      detail: `Remote CDN assets are excluded from local dist/ Disk/Transfer/VRAM totals. Sample: ${sampleUrls}${remoteAssets.length > 3 ? ` (+${remoteAssets.length - 3} more)` : ''}. Download or audit CDN assets before shipping to mobile.`,
+      estSaveTransferBytes: 0,
+      estSaveVramBytes: 0,
+      estSaveTransferMs: 0,
+    });
   }
 
   prescriptions.sort((a, b) => {

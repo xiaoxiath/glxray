@@ -49,7 +49,7 @@ A `dist/` folder that looks like **12 MB on disk** can explode to **340+ MB of G
   3. **Est. GPU VRAM** (standalone + GLB-embedded textures + GLB geometry buffers)
 - **Zero-Crash GLB / glTF 2.0 Static Parser**: Inspects `KHR_draco_mesh_compression`, `EXT_meshopt_compression`, `KHR_texture_basisu`, `EXT_texture_webp`, material slots (`normal`, `baseColor`, `metallicRoughness`), embedded textures, and animation keyframe buffers (`animations[]`) without loading Draco WASM decoders.
 - **5 Built-in Platform Presets**: `mobile-ios`, `youtube-playables`, `crazygames-mobile`, `poki`, `playable-ad`.
-- **10 Actionable Per-File Prescriptions**: Exact MB / VRAM savings with copyable `gltf-transform`, `toktx`, and `ffmpeg` commands.
+- **11 Actionable Per-File Prescriptions**: Exact MB / VRAM savings with copyable `gltf-transform`, `toktx`, and `ffmpeg` commands — automatically distinguishes HTML/CSS DOM images (recommends WebP/resize instead of KTX2) and flags hardcoded remote CDN 3D/Wasm URLs (`UNAUDITED_REMOTE_ASSETS`) without making network requests.
 - **Single-File Offline HTML Report (`--html`)**: Interactive Squarified Treemap with one-click **`Est. GPU VRAM` ⇄ `Transfer (Brotli)` ⇄ `Disk`** switching, zero external CDN links.
 - **GitHub Action PR Gate**: Zero-install bundled Node action posting Sticky PR Comments with file-by-file Transfer & VRAM deltas (`--compare`).
 - **AI Coding Agent Ready**: Token-friendly compact `--json` output, semantic exit codes (`0` pass, `1` budget fail, `2` error), and bundled `skills/glxray/SKILL.md` (`npx glxray skill`).

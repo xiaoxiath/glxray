@@ -13,6 +13,8 @@ import type {
   EngineDetection,
   GlxrayConfig,
   HtmlFinding,
+  RemoteAssetKind,
+  RemoteAssetRef,
   TextureInfo,
 } from './types.js';
 
@@ -54,6 +56,78 @@ const TEXTURE_EXTS = new Set([
 
 const AUDIO_EXTS = new Set(['.wav', '.mp3', '.ogg', '.opus', '.m4a', '.aac', '.flac']);
 const FONT_EXTS = new Set(['.woff2', '.woff', '.ttf', '.otf', '.eot']);
+
+const REMOTE_ASSET_URL_RE =
+  /["'`](https?:\/\/[^\s"'`<>\\]{6,300}?\.(glb|gltf|ktx2|hdr|exr|wasm|png|jpe?g|webp|avif|mp3|ogg|wav|mp4|webm)(?:[?#][^\s"'`<>\\]*)?)["'`]/gi;
+
+const IGNORED_REMOTE_HOSTS = [
+  'localhost',
+  '127.0.0.1',
+  '0.0.0.0',
+  'example.com',
+  'example.org',
+  'example.net',
+  'w3.org',
+  'schema.org',
+  'github.com',
+  'npmjs.org',
+  'developer.mozilla.org',
+];
+
+const DOM_IMG_REF_RE = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
+const CSS_URL_REF_RE = /url\(\s*["']?([^"')]+)["']?\s*\)/gi;
+
+function classifyRemoteKind(ext: string): RemoteAssetKind {
+  const e = ext.toLowerCase();
+  if (e === 'glb' || e === 'gltf' || e === 'ktx2' || e === 'hdr' || e === 'exr') return '3d';
+  if (e === 'wasm') return 'wasm';
+  if (e === 'mp3' || e === 'ogg' || e === 'wav') return 'audio';
+  if (e === 'mp4' || e === 'webm') return 'video';
+  return 'texture';
+}
+
+function isIgnoredRemoteUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host.endsWith('.example') || host.endsWith('.local') || host.endsWith('.invalid')) {
+      return true;
+    }
+    return IGNORED_REMOTE_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return true;
+  }
+}
+
+function collectRemoteAssetUrls(
+  text: string,
+  sourceRelPath: string,
+  map: Map<string, { kind: RemoteAssetKind; refs: Set<string> }>,
+): void {
+  // Bound scanning on massive single-file bundles to stay well under 2s total
+  const slice = text.length > 4_000_000 ? text.slice(0, 4_000_000) : text;
+  for (const match of slice.matchAll(REMOTE_ASSET_URL_RE)) {
+    const url = match[1];
+    const ext = match[2];
+    if (!url || !ext || url.includes('${') || isIgnoredRemoteUrl(url)) continue;
+    const existing = map.get(url);
+    if (existing) {
+      existing.refs.add(sourceRelPath);
+    } else if (map.size < 100) {
+      map.set(url, { kind: classifyRemoteKind(ext), refs: new Set([sourceRelPath]) });
+    }
+  }
+}
+
+function extractDomImageRefs(text: string, isCss: boolean, refs: Set<string>): void {
+  const re = isCss ? CSS_URL_REF_RE : DOM_IMG_REF_RE;
+  for (const match of text.matchAll(re)) {
+    const raw = match[1]?.trim();
+    if (!raw || raw.startsWith('data:') || /^https?:\/\//i.test(raw)) continue;
+    const clean = raw.split(/[?#]/)[0]?.replace(/^\.?\//, '');
+    if (clean) refs.add(clean.toLowerCase());
+  }
+}
 
 function toPosixPath(p: string): string {
   return p.split('\\').join('/');
@@ -104,6 +178,7 @@ export interface RawScanOutput {
   assets: AssetEntry[];
   textures: TextureInfo[];
   htmlFindings: HtmlFinding[];
+  remoteAssets: RemoteAssetRef[];
   engines: EngineDetection;
   ignoredSourceMaps: number;
 }
@@ -178,6 +253,8 @@ export async function scanBuildDirectory(
 
   const htmlTexts: { path: string; text: string }[] = [];
   const jsSamples: string[] = [];
+  const remoteUrlMap = new Map<string, { kind: RemoteAssetKind; refs: Set<string> }>();
+  const domImageRefs = new Set<string>();
 
   const fileList = Array.from(groups.values());
   const assets = await mapWithConcurrency(fileList, 8, async (group): Promise<AssetEntry> => {
@@ -271,10 +348,22 @@ export async function scanBuildDirectory(
       } else if (category === 'audio') {
         entry.audio = parseAudioBuffer(primaryBuf, ext);
       } else if (category === 'html') {
-        htmlTexts.push({ path: group.logicalRelPath, text: primaryBuf.toString('utf8') });
-      } else if (category === 'js' && jsSamples.length < 8) {
-        // Sample first 64KB of entry/main JS files for lightweight engine detection
-        jsSamples.push(primaryBuf.subarray(0, 65536).toString('utf8'));
+        const text = primaryBuf.toString('utf8');
+        htmlTexts.push({ path: group.logicalRelPath, text });
+        extractDomImageRefs(text, false, domImageRefs);
+        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+      } else if (category === 'css') {
+        const text = primaryBuf.toString('utf8');
+        extractDomImageRefs(text, true, domImageRefs);
+        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+      } else if (category === 'js') {
+        const text = primaryBuf.toString('utf8');
+        if (jsSamples.length < 8) {
+          jsSamples.push(text.slice(0, 65536));
+        }
+        collectRemoteAssetUrls(text, group.logicalRelPath, remoteUrlMap);
+      } else if (ext === '.json' && primaryBuf.byteLength <= 2 * 1024 * 1024) {
+        collectRemoteAssetUrls(primaryBuf.toString('utf8'), group.logicalRelPath, remoteUrlMap);
       }
     }
 
@@ -297,6 +386,22 @@ export async function scanBuildDirectory(
     }
   }
 
+  // Mark standalone images directly referenced by HTML <img> or CSS url() as dom-image
+  // (unless already claimed by a glTF material slot)
+  if (domImageRefs.size > 0) {
+    for (const asset of assets) {
+      if (!asset.texture || asset.texture.slot !== 'standalone') continue;
+      const lowerPath = asset.path.toLowerCase();
+      const baseName = lowerPath.split('/').pop() ?? lowerPath;
+      for (const ref of domImageRefs) {
+        if (lowerPath === ref || lowerPath.endsWith(`/${ref}`) || baseName === ref) {
+          asset.texture.slot = 'dom-image';
+          break;
+        }
+      }
+    }
+  }
+
   // Collect all GPU-relevant textures (standalone non-excluded + GLB embedded)
   const textures: TextureInfo[] = [];
   for (const asset of assets) {
@@ -307,6 +412,22 @@ export async function scanBuildDirectory(
       textures.push(...asset.glb.embeddedTextures);
     }
   }
+
+  const remoteKindRank: Record<RemoteAssetKind, number> = {
+    '3d': 5,
+    wasm: 4,
+    video: 3,
+    texture: 2,
+    audio: 1,
+  };
+  const remoteAssets: RemoteAssetRef[] = Array.from(remoteUrlMap.entries())
+    .map(([url, info]) => ({
+      url,
+      kind: info.kind,
+      referencedBy: Array.from(info.refs).slice(0, 5),
+    }))
+    .sort((a, b) => remoteKindRank[b.kind] - remoteKindRank[a.kind] || a.url.localeCompare(b.url))
+    .slice(0, 50);
 
   const largeWasmPaths = assets
     .filter((a) => a.category === 'wasm' && a.diskBytes >= 256 * 1024)
@@ -325,6 +446,7 @@ export async function scanBuildDirectory(
     assets,
     textures,
     htmlFindings,
+    remoteAssets,
     engines,
     ignoredSourceMaps,
   };

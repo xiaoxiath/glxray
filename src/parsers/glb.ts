@@ -136,6 +136,7 @@ function buildImageSlotMap(json: GltfJson): Map<number, TextureSlot> {
     emissive: 2,
     occlusion: 1,
     environment: 1,
+    'dom-image': 0,
     standalone: 0,
     unknown: 0,
   };

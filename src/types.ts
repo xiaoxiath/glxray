@@ -17,6 +17,7 @@ export type TextureSlot =
   | 'occlusion'
   | 'emissive'
   | 'environment'
+  | 'dom-image'
   | 'standalone'
   | 'unknown';
 
@@ -97,6 +98,14 @@ export interface HtmlFinding {
   blockingScripts: string[];
   preloadedHrefs: string[];
   missingWasmPreloads: string[];
+}
+
+export type RemoteAssetKind = '3d' | 'wasm' | 'texture' | 'audio' | 'video';
+
+export interface RemoteAssetRef {
+  url: string;
+  kind: RemoteAssetKind;
+  referencedBy: string[];
 }
 
 export type DetectedEngine =
@@ -244,6 +253,7 @@ export interface ScanReport {
   budgets: BudgetCheck[];
   engines: EngineDetection;
   htmlFindings: HtmlFinding[];
+  remoteAssets: RemoteAssetRef[];
   prescriptions: Prescription[];
   assets: AssetEntry[];
   textures: TextureInfo[];
@@ -295,6 +305,10 @@ export interface CompactAgentReport {
     estSaveTransferMs: number;
     command?: string;
   }[];
+  remoteAssets?: {
+    count: number;
+    sample: { url: string; kind: RemoteAssetKind }[];
+  };
   diff?: {
     brotliDeltaBytes: number;
     vramDeltaBytes: number;

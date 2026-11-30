@@ -416,4 +416,63 @@ describe('End-to-end directory scan, budgets, diff & reporters', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('detects remote CDN 3D/Wasm URLs while ignoring noise, and separates DOM images from WebGL textures', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glxray-remote-dom-'));
+    try {
+      await mkdir(join(dir, 'assets'), { recursive: true });
+      await writeFile(
+        join(dir, 'index.html'),
+        '<!doctype html><html><body><img src="/assets/banner.png" /><script type="module" src="/app.js"></script></body></html>',
+      );
+      await writeFile(
+        join(dir, 'style.css'),
+        '.hero { background: url("./assets/bg_css.png"); }',
+      );
+      await writeFile(
+        join(dir, 'app.js'),
+        [
+          'const model = "https://cdn.mygame.io/models/boss.glb";',
+          'const wasm = "https://cdn.mygame.io/engine/physics.wasm?v=2";',
+          'const ignoredLocal = "http://localhost:3000/test.glb";',
+          'const ignoredExample = "https://example.com/fake.png";',
+          'const ignoredTemplate = `https://cdn.mygame.io/${id}.glb`;',
+        ].join('\n'),
+      );
+      // Oversized HTML <img> banner (4096x2048) -> should prescribe WebP resize, NOT toktx
+      await writeFile(join(dir, 'assets/banner.png'), makeFakePng(4096, 2048, 6, 128));
+      // CSS background image (2048x1024) -> should also be classified as dom-image
+      await writeFile(join(dir, 'assets/bg_css.png'), makeFakePng(2048, 1024, 6, 128));
+      // Standalone WebGL texture loaded from JS (2048x2048) -> keeps toktx + DOM caveat
+      await writeFile(join(dir, 'assets/terrain.png'), makeFakePng(2048, 2048, 2, 128));
+
+      const report = await analyzeDirectory({ targetDir: dir, preset: 'mobile-ios' });
+
+      // Remote assets: 2 valid CDN URLs captured, localhost/example/template ignored
+      expect(report.remoteAssets.map((r) => r.url)).toEqual([
+        'https://cdn.mygame.io/models/boss.glb',
+        'https://cdn.mygame.io/engine/physics.wasm?v=2',
+      ]);
+      expect(report.prescriptions.some((p) => p.rule === 'UNAUDITED_REMOTE_ASSETS')).toBe(true);
+      const compact = JSON.parse(renderCompactJson(report, 6));
+      expect(compact.remoteAssets.count).toBe(2);
+
+      // HTML & CSS images get DOM_IMAGE_* WebP prescriptions, never toktx
+      const bannerRx = report.prescriptions.find((p) => p.target === 'assets/banner.png');
+      expect(bannerRx?.rule).toBe('DOM_IMAGE_OVERSIZED');
+      expect(bannerRx?.command).toContain('.webp');
+      expect(bannerRx?.command).not.toContain('toktx');
+
+      const cssRx = report.prescriptions.find((p) => p.target === 'assets/bg_css.png');
+      expect(cssRx?.rule).toBe('DOM_IMAGE_UNOPTIMIZED');
+
+      // Standalone WebGL texture gets toktx + honest DOM caveat
+      const terrainRx = report.prescriptions.find((p) => p.target === 'assets/terrain.png');
+      expect(terrainRx?.rule).toBe('TEXTURE_UNCOMPRESSED_GPU');
+      expect(terrainRx?.command).toContain('toktx');
+      expect(terrainRx?.detail).toContain('DOM <img>');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -75,6 +75,13 @@ export function toCompactAgentReport(report: ScanReport, top = 8): CompactAgentR
     caveats: report.caveats,
   };
 
+  if (report.remoteAssets.length > 0) {
+    compact.remoteAssets = {
+      count: report.remoteAssets.length,
+      sample: report.remoteAssets.slice(0, 5).map((r) => ({ url: r.url, kind: r.kind })),
+    };
+  }
+
   if (report.diff) {
     compact.diff = {
       brotliDeltaBytes: report.diff.brotliDeltaBytes,

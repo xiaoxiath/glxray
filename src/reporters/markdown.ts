@@ -97,6 +97,14 @@ export function renderMarkdownReport(report: ScanReport, top = 8): string {
     }
   }
 
+  if (report.remoteAssets.length > 0) {
+    const heavyCount = report.remoteAssets.filter((r) => r.kind === '3d' || r.kind === 'wasm').length;
+    lines.push('');
+    lines.push(
+      `> ⚠️ **Unaudited Remote Assets**: Detected ${report.remoteAssets.length} hardcoded CDN/remote asset URL(s) (${heavyCount} 3D/Wasm) in JS/HTML/JSON — not counted in local \`dist/\` totals.`,
+    );
+  }
+
   lines.push('');
   lines.push(
     `<sub>* Pure network transfer baseline at ${report.network.label}; excludes JS/Wasm parsing and GPU shader compilation. ** Static texture & geometry VRAM estimate only (excludes runtime RenderTargets, MSAA/post-processing FBOs, shadow maps, and live device peak). Audited by <a href="https://www.npmjs.com/package/glxray">glxray</a> v${report.toolVersion}.</sub>`,
