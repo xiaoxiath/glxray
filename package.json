@@ -29,7 +29,7 @@
   "files": [
     "dist/cli.mjs",
     "dist/index.mjs",
-    "dist/*.d.ts",
+    "dist/**/*.d.ts",
     "skills",
     "README.md",
     "LICENSE"
