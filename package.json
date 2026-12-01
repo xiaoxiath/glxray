@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/xiaoxiath/glxray.git"
+    "url": "git+https://github.com/xiaoxiath/glxray.git"
   },
   "homepage": "https://github.com/xiaoxiath/glxray#readme",
   "bugs": {
@@ -16,7 +16,7 @@
     "node": ">=20.1.0"
   },
   "bin": {
-    "glxray": "./dist/cli.mjs"
+    "glxray": "dist/cli.mjs"
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
